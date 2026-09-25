@@ -1,0 +1,22 @@
+results/
+experiments/
+tests/*
+# Anchor data to avoid ignoring the source package at src/jax_abc/data/.
+/data/
+exp/
+*reports*/
+*/exp/*
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.DS_Store
+.idea/
+.venv/
+.ruff_cache/
+build/
+dist/
+cache/
+outputs/
+wandb/
+.ipynb_checkpoints/
