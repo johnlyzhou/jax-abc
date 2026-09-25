@@ -26,8 +26,8 @@ dependencies = [
 dev = ["ruff"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
-include = ["jax_abc*"]
+where = ["."]
+include = ["envs*", "utils*"]
 
 [tool.ruff]
 extend-exclude = ["*.ipynb"]
@@ -38,7 +38,7 @@ target-version = "py311"
 extend-select = ["D", "I"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/jax_abc/training/train_state.py" = ["E731"]
+"utils/train_state.py" = ["E731"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

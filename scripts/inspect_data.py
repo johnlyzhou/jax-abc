@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 from abc_minimal.config import TrainConfig
 
-from jax_abc.data.abc_utils import make_dataloaders
+from envs.abc_utils import make_dataloaders
 
 
 def main():

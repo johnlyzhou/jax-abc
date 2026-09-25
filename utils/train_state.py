@@ -13,7 +13,7 @@ from flax import nnx
 from jax import numpy as jnp
 from overrides import override
 
-from jax_abc.training.nnx_utils import count_params, nonpytree_field
+from utils.nnx_utils import count_params, nonpytree_field
 
 default_filter = nnx.filterlib.All(nnx.Param, lambda path, _: path[0] == "networks")
 

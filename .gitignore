@@ -1,7 +1,7 @@
 results/
 experiments/
 tests/*
-# Anchor data to avoid ignoring the source package at src/jax_abc/data/.
+# Keep datasets at the repository root.
 /data/
 exp/
 *reports*/
