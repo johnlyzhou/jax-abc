@@ -7,6 +7,7 @@ import torch
 from abc_minimal.config import TrainConfig
 
 from envs.abc_utils import make_dataloaders
+from utils import recursive_shape_print
 
 
 def main():
@@ -25,12 +26,7 @@ def main():
     torch.manual_seed(config.seed)
     train, _, _ = make_dataloaders(config)
     for batch, prompts in train:
-        print("State:", batch["observations"]["state"]["state"].shape)
-        for camera, images in batch["observations"]["image"].items():
-            print(f"Camera {camera}:", images.shape, images.dtype)
-        print("Actions:", batch["actions"].shape)
-        print("Action masks:", batch["action_masks"].shape)
-        print("State masked:", batch["state_is_masked"])
+        recursive_shape_print(batch, base_name="Batch")
         print("Prompts:", prompts)
 
 
