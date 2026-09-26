@@ -33,9 +33,8 @@ class FrozenState(nnx.Variable):
 class TrainState(flax.struct.PyTreeNode):
     """Optimize NNX modules with a cached graph definition.
 
-    Perform the graph traversal only once with
-    nnx.split and storing the nnx.GraphDef as a static field. Otherwise, nnx.jit would need to traverse the Python
-    object graph to split the module on every call, which is slow.
+    Perform the graph traversal only once with nnx.split and store the nnx.GraphDef as a static field. Otherwise,
+    nnx.jit would need to traverse the Python object graph to split the module on every call, which is slow.
 
     NNX also differentiates with respect to all nnx.Params by default, which can be wasteful when maintaining frozen or
     target networks. The default behavior in this TrainState is to compute gradients for all nnx.Params in the model and
