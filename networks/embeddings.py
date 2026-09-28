@@ -1,5 +1,3 @@
-"""Diffusion timestep embeddings ported from jaxrl."""
-
 import math
 from collections.abc import Callable
 
