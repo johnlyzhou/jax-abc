@@ -17,6 +17,7 @@ dependencies = [
     "einops==0.8.2",
     "overrides==7.7.0",
     "numpy",
+    "ml-collections",
     "abc-minimal @ git+https://github.com/amazon-far/abc.git@6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0",
     "torch==2.11.0+cu128 ; sys_platform == 'linux'",
     "torchcodec==0.11.0+cpu ; sys_platform == 'linux'",
@@ -27,7 +28,7 @@ dev = ["ruff"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["envs*", "utils*"]
+include = ["agents*", "networks*", "datasets*", "utils*"]
 
 [tool.ruff]
 extend-exclude = ["*.ipynb"]
