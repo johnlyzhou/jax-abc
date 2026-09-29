@@ -3,7 +3,17 @@ from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import nnx
+
+
+def get_1d_sincos_pos_embed(embed_dim, length):
+    """Compute with numpy and cast to jax.numpy later on, following ABC conventions."""
+    omega = np.arange(embed_dim // 2, dtype=np.float64)
+    omega /= embed_dim / 2.0
+    omega = 1.0 / 10000**omega
+    out = np.einsum("m,d->md", np.arange(length, dtype=np.float64), omega)
+    return np.concatenate([np.sin(out), np.cos(out)], axis=1)
 
 
 def diffusion_fourier_features(timesteps: jax.Array, embed_dim: int, max_period: float = 10_000.0) -> jax.Array:
