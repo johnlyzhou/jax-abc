@@ -7,11 +7,11 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from networks.clip import CLIP_VISION_OUTPUT_DIM
 from networks.embeddings import TimestepEmbedder, get_1d_sincos_pos_embed
 from utils.math import masked_mse
 from utils.train_state import Constant
 
-CLIP_VISION_OUTPUT_DIM = 512
 NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
 
 
@@ -172,17 +172,17 @@ class DiffusionTransformer(nnx.Module):
         action_dim: int,
         chunk_length: int,
         hidden_size: int,
-        num_blocks: int,
+        depth: int,
         num_heads: int,
         rngs: nnx.Rngs,
         mlp_ratio: float = 4.0,
     ):
-        self.num_blocks = num_blocks
+        self.depth = depth
         self.action_embedder = nnx.Linear(action_dim, hidden_size, rngs=rngs)
         pos_embed = get_1d_sincos_pos_embed(hidden_size, chunk_length)
         self.pos_embed = Constant(jnp.asarray(pos_embed, dtype=jnp.float32)[None, ...])
 
-        @nnx.split_rngs(splits=num_blocks)
+        @nnx.split_rngs(splits=depth)
         @nnx.vmap(in_axes=(0,), out_axes=0)
         def create_stacked_blocks(init_rngs: nnx.Rngs):
             return DiTBlock(
@@ -204,7 +204,7 @@ class DiffusionTransformer(nnx.Module):
             block = nnx.merge(graphdef, block_state)
             return block(x, c, vision_tokens, prefix_mask), None
 
-        x_out, _ = jax.lax.scan(scan_fn, x_embed, state, length=self.num_blocks)
+        x_out, _ = jax.lax.scan(scan_fn, x_embed, state, length=self.depth)
         return self.final_layer(x_out, c, prefix_mask)
 
 
