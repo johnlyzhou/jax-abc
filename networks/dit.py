@@ -332,7 +332,7 @@ class DiTPolicy(nnx.Module):
         """Compute flow-matching training loss with optional action prefix conditioning.
 
         Args:
-            batch: Training batch containing
+            batch: Training batch dictionary.
                 state: proprioceptive state of shape (B, state_dim).
                 images: dict mapping camera names to images of shape (B, H, W, C).
                 actions: actions of shape (B, T, action_dim).
@@ -397,7 +397,22 @@ class DiTPolicy(nnx.Module):
         num_steps: int = 10,
         noise: jax.Array | None = None,
     ):
-        pass
+        B = batch["state"].shape[0]
+        if noise is None:
+            noise = jax.random.normal(self.rngs.sampling(), (B, self.chunk_length, self.action_dim))
+
+        vision_tokens = self.build_vision_tokens(batch["images"])
+        dt = -1.0 / num_steps
+
+        def scan_fn(x_t: jax.Array, i: jax.Array):
+            t = jnp.full((B,), i / num_steps)
+            c = self.compute_cond(batch["state"], batch["task_vec_clip"], t)
+            vels = self.predict_velocity(x_t, c, vision_tokens)
+            x_t = x_t + vels * dt
+            return x_t, None
+
+        actions, _ = jax.lax.scan(scan_fn, init=noise, xs=jnp.arange(num_steps, 0, -1))
+        return actions
 
     def sample_actions_rtc(
         self,
@@ -407,4 +422,29 @@ class DiTPolicy(nnx.Module):
         num_steps: int = 10,
         noise: jax.Array | None = None,
     ):
-        pass
+        B = batch["state"].shape[0]
+        if noise is None:
+            noise = jax.random.normal(self.rngs.sampling(), (B, self.chunk_length, self.action_dim))
+
+        prefix_pos = jnp.arange(self.chunk_length) < prefix_length
+        prefix_t_mask = einops.repeat(prefix_pos, "t -> b t", b=B)
+        prefix_mask = prefix_t_mask[..., None]
+
+        noise_or_prefix = jnp.where(prefix_mask, action_prefix, noise)
+
+        vision_tokens = self.build_vision_tokens(batch["images"])
+        dt = -1.0 / num_steps
+
+        def scan_fn(x_t: jax.Array, i: jax.Array):
+            t = jnp.full((B,), i / num_steps)
+            # Compute conds for both noisy actions and clean prefixes.
+            t_pair = jnp.stack([jnp.zeros_like(t), t], axis=1)
+            c_pair = self.compute_cond(batch["state"], batch["task_vec_clip"], t_pair)
+
+            vels = self.predict_velocity(x_t, c_pair, vision_tokens, prefix_mask=prefix_t_mask)
+            x_t = x_t + vels * dt
+            x_t = jnp.where(prefix_mask, action_prefix, x_t)
+            return x_t, None
+
+        actions, _ = jax.lax.scan(scan_fn, init=noise_or_prefix, xs=jnp.arange(num_steps, 0, -1))
+        return actions
