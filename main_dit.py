@@ -1,5 +1,6 @@
 """Run offline imitation learning."""
 
+import glob
 import json
 import os
 import time
@@ -18,7 +19,7 @@ from ml_collections import config_flags
 from agents.dit import DiTPolicy
 from datasets.abc_utils import make_dataloaders
 from utils.loggers import CsvLogger, get_exp_name, get_flag_dict, setup_wandb
-from utils.train_state import TrainState, save_latest_trainstate
+from utils.train_state import TrainState, restore_trainstate, save_latest_trainstate, save_model, save_trainstate
 
 FLAGS = flags.FLAGS
 
@@ -93,6 +94,9 @@ def main(_):
     if FLAGS.latest_checkpoint_interval <= 0:
         raise ValueError("latest_checkpoint_interval must be positive")
 
+    if FLAGS.restore_path is not None and FLAGS.restore_epoch is None:
+        raise ValueError("--restore_epoch is required when --restore_path is set; use 0 for a latest/ checkpoint.")
+
     # Set up loggers.
     if not FLAGS.test:
         exp_name = get_exp_name(FLAGS.seed)
@@ -120,11 +124,21 @@ def main(_):
     tx = agent.configure_optimizers()
     # TODO: Configure max_action_prefix, p_prefix_cond, and prefix_noise_scale in this loss callback.
     train_state = TrainState.create(agent, tx=tx, loss_fn=lambda model, batch: model(batch))
-    # TODO: Restore TrainState (including step/RNGs/optimizer) and checkpoint norm_stats before building loaders.
+    norm_stats = None
+    if FLAGS.restore_path is not None:
+        train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
+        train_state.update(agent)
+        # The restore helper has verified that the path matches exactly one directory.
+        restore_dir = Path(glob.glob(FLAGS.restore_path)[0])
+        run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
+        with open(run_dir / "norm_stats.json") as f:
+            norm_stats = json.load(f)
 
     # Replicate model state and shard batches across visible devices.
     devices = jax.devices()
-    # TODO: Validate global batch divisibility; this setup assumes one process owns all visible devices.
+    # Batch divisibility is enforced by device_put below.
+    if jax.process_count() != 1:
+        raise ValueError("DiT training assumes one process owns all visible devices.")
     mesh = Mesh(devices, axis_names=("dp",))
     model_sharding = NamedSharding(mesh, PartitionSpec())
     data_sharding = NamedSharding(mesh, PartitionSpec("dp"))
@@ -142,7 +156,7 @@ def main(_):
         val_batches=FLAGS.val_batches,
         mask_state_ratio=FLAGS.mask_state_ratio,
         resume_step=int(train_state.step),
-        # TODO: Pass restored norm_stats here when resuming instead of reloading dataset statistics.
+        norm_stats=norm_stats,
     )
     print(f"Train batches: {len(train_loader)}")
     for name, loader in val_loaders.items():
@@ -192,7 +206,12 @@ def main(_):
         if not FLAGS.test and (step % FLAGS.latest_checkpoint_interval == 0 or step == FLAGS.train_steps):
             save_latest_trainstate(train_state, FLAGS.save_dir)
 
-        # TODO: Save periodic TrainState checkpoints and model exports at their configured intervals.
+        if not FLAGS.test and (step % FLAGS.checkpoint_interval == 0 or step == FLAGS.train_steps):
+            save_trainstate(train_state, FLAGS.save_dir, step)
+
+        if not FLAGS.test and (step % FLAGS.save_interval == 0 or step == FLAGS.train_steps):
+            train_state.update(agent)
+            save_model(agent, FLAGS.save_dir, step)
 
     if train_logger is not None:
         train_logger.close()
