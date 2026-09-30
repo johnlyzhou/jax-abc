@@ -3,6 +3,7 @@ from typing import Literal
 
 import einops
 import jax
+import optax
 from flax import nnx
 from jax import numpy as jnp
 
@@ -15,7 +16,7 @@ from utils.math import masked_mse
 
 @dataclasses.dataclass
 class DiTConfig:
-    """ABC-DiT architecture defaults."""
+    """ABC-DiT architecture and optimizer defaults."""
 
     hidden_size: int = 1536
     depth: int = 32
@@ -36,6 +37,16 @@ class DiTConfig:
     vision_pool_num_queries: int = 12
     vision_pool_num_heads: int = 8
     vision_pool_mlp_ratio: int = 4
+
+    # AdamW with linear warmup followed by a constant learning rate.
+    learning_rate: float = 1e-4
+    lr_warmup_steps: int = 1000
+    weight_decay: float = 0.01
+    adam_beta1: float = 0.9
+    adam_beta2: float = 0.95
+    adam_epsilon: float = 1e-8
+    max_grad_norm: float = 10.0
+    vision_lr_scale: float = 1.0
 
 
 class DiTPolicy(nnx.Module):
@@ -121,6 +132,36 @@ class DiTPolicy(nnx.Module):
             vision_tokens_proj=vision_tokens_proj_def,
             vision_camera_embed=vision_camera_embed_def,
             dit=dit_def,
+        )
+
+    def configure_optimizers(self):
+        """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
+        config = self.config
+
+        def learning_rate(step):
+            # Linear warmup.
+            return config.learning_rate * jnp.minimum((step + 1) / max(config.lr_warmup_steps, 1), 1.0)
+
+        def adamw(lr_scale):
+            return optax.adamw(
+                learning_rate=lambda step: lr_scale * learning_rate(step),
+                b1=config.adam_beta1,
+                b2=config.adam_beta2,
+                eps=config.adam_epsilon,
+                weight_decay=config.weight_decay,
+            )
+
+        def param_labels(params):
+            backbone_path = (jax.tree_util.DictKey("networks"), jax.tree_util.DictKey("img_backbone"))
+            return jax.tree.map_with_path(lambda path, _: "backbone" if path[:2] == backbone_path else "head", params)
+
+        # Clip over all parameters together, before splitting into optimizer groups.
+        return optax.chain(
+            optax.clip_by_global_norm(config.max_grad_norm),
+            optax.multi_transform(
+                {"head": adamw(1.0), "backbone": adamw(config.vision_lr_scale)},
+                param_labels,
+            ),
         )
 
     def pool_vision_tokens(self, vision_tokens):
