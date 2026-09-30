@@ -1,6 +1,4 @@
-import dataclasses
 from functools import partial
-from typing import Literal
 
 import einops
 import jax
@@ -8,36 +6,12 @@ import jax.numpy as jnp
 from flax import nnx
 
 from networks.clip import CLIP_VISION_OUTPUT_DIM
+from networks.configs import DiTConfig
 from networks.embeddings import TimestepEmbedder, get_1d_sincos_pos_embed
 from utils.math import masked_mse
 from utils.train_state import Constant
 
 NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
-
-
-@dataclasses.dataclass
-class DiTConfig:
-    """ABC-DiT architecture defaults."""
-
-    hidden_size: int = 1536
-    depth: int = 32
-    num_heads: int = 24
-    mlp_ratio: float = 4.0
-    state_dim: int = 14
-    action_dim: int = 14
-    chunk_length: int = 30
-    camera_keys: tuple[str, ...] = ("top", "left", "right")
-    task_embed_dim: int = 512
-
-    # Vision backbone: "dinov3" or "clip"
-    vision_backbone: Literal["dinov3", "clip"] = "dinov3"
-
-    vit_embed_dim: int = 768
-    vit_depth: int = 12
-    vit_num_heads: int = 12
-    vision_pool_num_queries: int = 12
-    vision_pool_num_heads: int = 8
-    vision_pool_mlp_ratio: int = 4
 
 
 def modulate(x, shift, scale):
