@@ -1,4 +1,4 @@
-"""Adapt native ABC dataloaders to JAX-RL observation and action batches."""
+"""Adapt native ABC dataloaders to NumPy/JAX batches."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import einops
 import jax
-import numpy as np
 
 if TYPE_CHECKING:
     from abc_minimal.config import TrainConfig
@@ -15,23 +14,13 @@ if TYPE_CHECKING:
 
 
 def format_batch(batch: dict) -> tuple[dict, tuple[str, ...]]:
-    """Convert a native CPU batch to NumPy arrays and separate host-side prompts."""
-    # Keep ABC's normalized values and augmentations; change only the field and axis layout.
-    actions = batch["actions"].numpy()
-    observations = {
-        "state": {"state": batch["state"].numpy()},
-        "image": {
-            camera: einops.rearrange(image.numpy(), "b c h w -> b h w c") for camera, image in batch["images"].items()
-        },
-    }
-    if "task_vec_clip" in batch:
-        observations["task_vec_clip"] = batch["task_vec_clip"].numpy()
-
-    numeric_batch = {
-        "observations": observations,
-        "actions": actions,
-        "action_masks": np.ones(actions.shape[:2], dtype=bool),
-        "state_is_masked": batch["state_is_masked"].numpy(),
+    """Convert a native CPU batch to NumPy arrays and separate prompt strings."""
+    numeric_batch = jax.tree.map(
+        lambda tensor: tensor.numpy(), {key: value for key, value in batch.items() if key != "prompt"}
+    )
+    # Rearrange to channel-last for Flax.
+    numeric_batch["images"] = {
+        camera: einops.rearrange(image, "b c h w -> b h w c") for camera, image in numeric_batch["images"].items()
     }
     return numeric_batch, tuple(batch["prompt"])
 
