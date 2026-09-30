@@ -6,7 +6,6 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from networks.configs import DiTConfig
 from utils.train_state import Constant
 
 kernel_init = nnx.initializers.truncated_normal(stddev=0.02, lower=-100.0, upper=100.0)
@@ -218,11 +217,11 @@ class DinoVisionTransformer(nnx.Module):
 class DinoVisionBackbone(nnx.Module):
     """Wrapper around DinoVisionTransformer with an optional bf16-cast forward path."""
 
-    def __init__(self, config: DiTConfig, rngs: nnx.Rngs):
+    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs):
         self.dinov3_model = DinoVisionTransformer(
-            embed_dim=config.vit_embed_dim,
-            depth=config.vit_depth,
-            num_heads=config.vit_num_heads,
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
             rngs=rngs,
         )
         self.bfloat16 = False
