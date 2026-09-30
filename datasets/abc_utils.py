@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import einops
 import jax
 import numpy as np
-from einops import rearrange
 
 if TYPE_CHECKING:
     from abc_minimal.config import TrainConfig
@@ -20,7 +20,9 @@ def format_batch(batch: dict) -> tuple[dict, tuple[str, ...]]:
     actions = batch["actions"].numpy()
     observations = {
         "state": {"state": batch["state"].numpy()},
-        "image": {camera: rearrange(image.numpy(), "b c h w -> b h w c") for camera, image in batch["images"].items()},
+        "image": {
+            camera: einops.rearrange(image.numpy(), "b c h w -> b h w c") for camera, image in batch["images"].items()
+        },
     }
     if "task_vec_clip" in batch:
         observations["task_vec_clip"] = batch["task_vec_clip"].numpy()

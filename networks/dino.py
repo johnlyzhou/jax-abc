@@ -193,8 +193,9 @@ class DinoVisionTransformer(nnx.Module):
             [
                 einops.repeat(self.cls_token.value, "1 1 d -> b 1 d", b=B),
                 einops.repeat(self.storage_tokens.value, "1 n d -> b n d", b=B),
-                x
-            ], axis=1
+                x,
+            ],
+            axis=1,
         )
         rope = self.rope_embed(H, W)
 
@@ -210,7 +211,7 @@ class DinoVisionTransformer(nnx.Module):
 
         # Slice out storage tokens.
         cls_out = x[:, :1]
-        patches = x[:, 1 + self.N_STORAGE_TOKENS:]
+        patches = x[:, 1 + self.N_STORAGE_TOKENS :]
         return jnp.concatenate([cls_out, patches], axis=1)
 
 
