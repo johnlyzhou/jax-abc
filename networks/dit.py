@@ -7,6 +7,7 @@ from flax import nnx
 
 from networks.clip import CLIP_VISION_OUTPUT_DIM
 from networks.configs import DiTConfig
+from networks.dino import DinoVisionBackbone
 from networks.embeddings import TimestepEmbedder, get_1d_sincos_pos_embed
 from utils.math import masked_mse
 from utils.train_state import Constant
@@ -210,7 +211,11 @@ class DiTPolicy(nnx.Module):
         img_global_dim = CLIP_VISION_OUTPUT_DIM if config.vision_backbone == "clip" else config.vit_embed_dim
         img_proj_def = nnx.Linear(img_global_dim, H, rngs=rngs)
 
-        img_backbone_def = None  # CLIP or Dino
+        if config.vision_backbone == "clip":
+            raise NotImplementedError
+        else:
+            img_backbone_def = DinoVisionBackbone(config, rngs=rngs)
+
         attn_pool_queries_def = nnx.Dict(
             {
                 camera: nnx.Param(
@@ -250,6 +255,7 @@ class DiTPolicy(nnx.Module):
             task_to_hidden=task_to_hidden_def,
             cond_proj=cond_proj_def,
             img_proj=img_proj_def,
+            img_backbone=img_backbone_def,
             attn_pool_queries=attn_pool_queries_def,
             attn_pool=attn_pool_def,
             vision_tokens_proj=vision_tokens_proj_def,
@@ -274,7 +280,25 @@ class DiTPolicy(nnx.Module):
         return einops.rearrange(vision_tokens, "b nc k d -> b (nc k) d")
 
     def build_vision_tokens(self, images):
-        raise NotImplementedError
+        """Encode images as a sequence of vision tokens.
+
+        Args:
+            images: dict mapping camera names to ImageNet-normalized images of shape (B, 224, 224, 3).
+
+        Returns: vision tokens of shape (B, num_cameras * queries, hidden_size).
+        """
+        B = images[self.camera_keys[0]].shape[0]
+        num_cameras = len(self.camera_keys)
+        if B * num_cameras <= 32:
+            # Fuse small inference batches for better GPU utilization. TODO: should tune for our hardware.
+            all_images = jnp.concatenate([images[cam] for cam in self.camera_keys])
+            all_tokens = self.networks["img_backbone"](all_images)
+            all_tokens = einops.rearrange(all_tokens, "(nc b) p d -> nc b p d", nc=num_cameras)
+        else:
+            # Process image batches sequentially (per-camera).
+            all_tokens = jnp.stack([self.networks["img_backbone"](images[cam]) for cam in self.camera_keys])
+
+        return self.pool_vision_tokens(all_tokens)
 
     def compute_cond(self, state, task_vec_clip, t_cond):
         """Embed state, task, and diffusion time separately, then concatenate and embed jointly."""
