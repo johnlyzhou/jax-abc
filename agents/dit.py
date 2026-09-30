@@ -1,8 +1,6 @@
-import dataclasses
-from typing import Literal
-
 import einops
 import jax
+import ml_collections
 import optax
 from flax import nnx
 from jax import numpy as jnp
@@ -14,45 +12,10 @@ from networks.embeddings import TimestepEmbedder
 from utils.math import masked_mse
 
 
-@dataclasses.dataclass
-class DiTConfig:
-    """ABC-DiT architecture and optimizer defaults."""
-
-    hidden_size: int = 1536
-    depth: int = 32
-    num_heads: int = 24
-    mlp_ratio: float = 4.0
-    state_dim: int = 14
-    action_dim: int = 14
-    chunk_length: int = 30
-    camera_keys: tuple[str, ...] = ("top", "left", "right")
-    task_embed_dim: int = 512
-
-    # Vision backbone: "dinov3" or "clip"
-    vision_backbone: Literal["dinov3", "clip"] = "dinov3"
-
-    vit_embed_dim: int = 768
-    vit_depth: int = 12
-    vit_num_heads: int = 12
-    vision_pool_num_queries: int = 12
-    vision_pool_num_heads: int = 8
-    vision_pool_mlp_ratio: int = 4
-
-    # AdamW with linear warmup followed by a constant learning rate.
-    learning_rate: float = 1e-4
-    lr_warmup_steps: int = 1000
-    weight_decay: float = 0.01
-    adam_beta1: float = 0.9
-    adam_beta2: float = 0.95
-    adam_epsilon: float = 1e-8
-    max_grad_norm: float = 10.0
-    vision_lr_scale: float = 1.0
-
-
 class DiTPolicy(nnx.Module):
     """Minimal ABC-DiT in JAX."""
 
-    def __init__(self, seed: int, config: DiTConfig):
+    def __init__(self, seed: int, config: ml_collections.ConfigDict):
         init_rng, train_rng, sample_rng = jax.random.split(jax.random.PRNGKey(seed), 3)
         rngs = nnx.Rngs(params=init_rng, training=train_rng, sampling=sample_rng)
         self.rngs = rngs
@@ -347,3 +310,38 @@ class DiTPolicy(nnx.Module):
 
         actions, _ = jax.lax.scan(scan_fn, init=noise_or_prefix, xs=jnp.arange(num_steps, 0, -1))
         return actions
+
+
+def get_config():
+    """Return ABC-DiT architecture and optimizer defaults."""
+    config = ml_collections.ConfigDict(
+        dict(
+            hidden_size=1536,
+            depth=32,
+            num_heads=24,
+            mlp_ratio=4.0,
+            state_dim=14,
+            action_dim=14,
+            chunk_length=30,
+            camera_keys=("top", "left", "right"),
+            task_embed_dim=512,
+            # Vision backbone: "dinov3" or "clip"
+            vision_backbone="dinov3",
+            vit_embed_dim=768,
+            vit_depth=12,
+            vit_num_heads=12,
+            vision_pool_num_queries=12,
+            vision_pool_num_heads=8,
+            vision_pool_mlp_ratio=4,
+            # AdamW with linear warmup followed by a constant learning rate.
+            learning_rate=1e-4,
+            lr_warmup_steps=1000,
+            weight_decay=0.01,
+            adam_beta1=0.9,
+            adam_beta2=0.95,
+            adam_epsilon=1e-8,
+            max_grad_norm=10.0,
+            vision_lr_scale=1.0,
+        )
+    )
+    return config
