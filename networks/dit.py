@@ -354,11 +354,11 @@ class DiTPolicy(nnx.Module):
 
         # Sample action prefix mask and set diffusion time to 0 for prefix actions.
         if max_action_prefix > 0 and p_prefix_cond > 0.0:
-            apply_prefix = jax.random.uniform(self.rngs.training(), B) < p_prefix_cond
+            apply_prefix = jax.random.uniform(self.rngs.training(), (B,)) < p_prefix_cond
             if "state_is_masked" in batch:
                 apply_prefix = apply_prefix & ~batch["state_is_masked"]
 
-            prefix_len = jax.random.randint(self.rngs.training(), B, 0, max_action_prefix)
+            prefix_len = jax.random.randint(self.rngs.training(), (B,), 0, max_action_prefix)
             prefix_len = jnp.where(apply_prefix, prefix_len, 0)
             prefix_mask = jnp.arange(T)[None, :] < prefix_len[:, None]
             prefix_mask = prefix_mask[..., None]  # (B, T, 1)
