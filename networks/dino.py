@@ -231,7 +231,7 @@ class DinoVisionBackbone(nnx.Module):
         dtype = jnp.bfloat16 if self.bfloat16 else jnp.float32
         self.dinov3_model.set_attributes(nnx.Any(nnx.Linear, nnx.Conv, LinearKMaskedBias), dtype=dtype)
 
-    def encode_image_tokens(self, images):
+    def __call__(self, images):
         """Optionally perform image token encoding in bf16."""
         tokens = self.dinov3_model.encode_image_tokens(images)
         return tokens.astype(jnp.float32) if self.bfloat16 else tokens
