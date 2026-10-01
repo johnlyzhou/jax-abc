@@ -5,6 +5,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from networks.activations import GELU
 from networks.embeddings import get_1d_sincos_pos_embed
 from utils.train_state import Constant
 
@@ -51,7 +52,7 @@ class DiTBlock(nnx.Module):
         mlp_hidden_dim = int(mlp_ratio * hidden_size)
         self.mlp = nnx.Sequential(
             nnx.Linear(hidden_size, mlp_hidden_dim, rngs=rngs),
-            nnx.gelu,
+            GELU(approximate=True),
             nnx.Linear(mlp_hidden_dim, hidden_size, rngs=rngs),
         )
         self.norm_xattn = NonAffineLayerNorm(hidden_size, rngs=rngs)
@@ -124,7 +125,7 @@ class AttentionPoolBlock(nnx.Module):
         mlp_hidden_dim = int(mlp_ratio * embed_dim)
         self.mlp = nnx.Sequential(
             nnx.Linear(embed_dim, mlp_hidden_dim, rngs=rngs),
-            partial(nnx.gelu, approximate=False),
+            GELU(approximate=False),
             nnx.Linear(mlp_hidden_dim, embed_dim, rngs=rngs),
         )
 
