@@ -317,6 +317,7 @@ def get_config():
     """Return ABC-DiT architecture, loss, and optimizer defaults."""
     config = ml_collections.ConfigDict(
         dict(
+            # Architecture.
             hidden_size=1536,
             depth=32,
             num_heads=24,
@@ -326,23 +327,16 @@ def get_config():
             chunk_length=30,
             camera_keys=("top", "left", "right"),
             task_embed_dim=512,
-            # Vision backbone: "dinov3" or "clip"
-            vision_backbone="dinov3",
-            # Backbone computation: "bf16" or "fp32"; parameters remain FP32.
-            dino_dtype="bf16",
+            # Visual encoder.
+            vision_backbone="dinov3",  # Pretrained backbone model ("dinov3" or "clip").
+            dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
             vit_embed_dim=768,
             vit_depth=12,
             vit_num_heads=12,
             vision_pool_num_queries=12,
             vision_pool_num_heads=8,
             vision_pool_mlp_ratio=4,
-            # Exclusive upper bound on prefix lengths; zero disables prefix conditioning.
-            max_action_prefix=0,
-            # Probability of prefix conditioning for examples with unmasked state.
-            p_prefix_cond=1.0,
-            # Standard deviation of noise added to prefix actions.
-            prefix_noise_scale=0.0,
-            # AdamW with linear warmup followed by a constant learning rate.
+            # Optimizer.
             learning_rate=1e-4,
             lr_warmup_steps=1000,
             weight_decay=0.01,
@@ -351,6 +345,10 @@ def get_config():
             adam_epsilon=1e-8,
             max_grad_norm=10.0,
             vision_lr_scale=1.0,
+            # RTC-style prefix conditioning.
+            max_action_prefix=0,  # Exclusive upper bound on prefix lengths.
+            p_prefix_cond=1.0,  # Probability of prefix conditioning for examples with unmasked state.
+            prefix_noise_scale=0.0,  # Standard deviation of noise added to prefix actions.
         )
     )
     return config
