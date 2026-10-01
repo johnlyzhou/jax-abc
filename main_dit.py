@@ -1,6 +1,7 @@
 import glob
 import json
 import os
+import pickle
 import time
 from pathlib import Path
 
@@ -12,13 +13,22 @@ import wandb
 from abc_minimal.config import TrainConfig as ABCTrainConfig
 from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
+from flax import nnx
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from ml_collections import config_flags
 
 from agents.dit import DiTPolicy
 from datasets.abc_utils import make_dataloaders
+from networks.clip import CLIPTextEmbedder
 from utils.loggers import CsvLogger, get_exp_name, get_flag_dict, setup_wandb
-from utils.train_state import TrainState, restore_trainstate, save_latest_trainstate, save_model, save_trainstate
+from utils.train_state import (
+    TrainState,
+    restore_model_state,
+    restore_trainstate,
+    save_latest_trainstate,
+    save_model,
+    save_trainstate,
+)
 
 FLAGS = flags.FLAGS
 
@@ -33,6 +43,7 @@ flags.DEFINE_integer("restore_epoch", None, "Restore epoch.")
 
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 100, "Logging interval.")
+flags.DEFINE_integer("validation_interval", 1000, "Validation loss interval; zero disables validation.")
 flags.DEFINE_integer("latest_checkpoint_interval", 100000, "Rolling recovery-checkpoint interval.")
 flags.DEFINE_integer("checkpoint_interval", 20000, "Periodic TrainState checkpoint interval.")
 flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
@@ -40,6 +51,13 @@ flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
 flags.DEFINE_integer("batch_size", 90, "Global batch size across visible devices.")
 flags.DEFINE_integer("num_workers", 0, "Number of ABC data-loading workers.")
+flags.DEFINE_string(
+    "dino_ckpt",
+    "checkpoints/dinov3_vitb16_nnx.pkl",
+    "Converted NNX DINO checkpoint",
+)
+flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Converted NNX CLIP text checkpoint.")
+flags.DEFINE_string("clip_bpe_path", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP BPE vocabulary path.")
 flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task"], "ABC dataset mixture.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 flags.DEFINE_float("mask_state_ratio", 0.1, "Probability of masking proprioceptive state during training.")
@@ -85,6 +103,35 @@ def prepare_dataset(
     return make_dataloaders(data_config, norm_stats=norm_stats, resume_step=resume_step)
 
 
+@jax.jit
+def validation_step(train_state, batch):
+    """Evaluate a batch and advance evaluation state using the cached model graph."""
+    agent = nnx.merge(train_state.model_def, train_state.state)
+    agent.eval()
+    loss, _ = agent(batch)
+    return train_state.replace(state=nnx.state(agent)), loss
+
+
+def validate(train_state, val_loaders, text_embedder, data_sharding):
+    """Average validation loss over examples in each dataset split."""
+    # Advance evaluation RNGs across batches without replacing the training state.
+    eval_state = train_state
+    metrics = {}
+    for name, loader in val_loaders.items():
+        total_loss = 0.0
+        num_examples = 0
+        for batch, prompts in loader:
+            batch["task_vec_clip"] = text_embedder.encode(prompts)
+            batch_size = batch["actions"].shape[0]
+            eval_state, loss = validation_step(eval_state, jax.device_put(batch, data_sharding))
+            total_loss += float(jax.device_get(loss)) * batch_size
+            num_examples += batch_size
+        if num_examples == 0:
+            tqdm.tqdm.write(f"Validation split {name} has no full batches; reporting NaN.")
+        metrics[f"validation/{name}/loss"] = total_loss / num_examples if num_examples else float("nan")
+    return metrics
+
+
 def main(_):
     """Initialize DiT training and log periodic update metrics."""
     config = FLAGS.agent
@@ -109,7 +156,7 @@ def main(_):
         with open(os.path.join(FLAGS.save_dir, "flags.json"), "w") as f:
             json.dump(flag_dict, f)
         # FLAGS.agent is included in flags.json and checkpoint model_config.
-        # TODO: Include flow/text-encoder settings once they are wired in.
+        # TODO: Include flow settings once they are wired in.
 
     if FLAGS.checkpoint_interval is None:
         FLAGS.checkpoint_interval = FLAGS.train_steps
@@ -118,7 +165,13 @@ def main(_):
         FLAGS.save_interval = FLAGS.train_steps
 
     agent = DiTPolicy(FLAGS.seed, config)
-    # TODO: Restore converted pretrained DINO weights before creating optimizer state.
+    if FLAGS.restore_path is None and FLAGS.dino_ckpt:
+        dino_path = Path(FLAGS.dino_ckpt).expanduser()
+        with dino_path.open("rb") as checkpoint_file:
+            dino_checkpoint = pickle.load(checkpoint_file)
+        restore_model_state(agent.networks["img_backbone"].dinov3_model, dino_checkpoint["state"])
+        del dino_checkpoint
+        print(f"Loaded pretrained DINO weights from {dino_path}")
     # TODO: Expose the backbone BF16 computation option and apply it before tracing.
 
     # Initialize train state.
@@ -163,10 +216,11 @@ def main(_):
         with open(os.path.join(FLAGS.save_dir, "norm_stats.json"), "w") as f:
             json.dump(jax.tree.map(lambda value: value.tolist(), norm_stats), f)
 
-    # TODO: Construct the reference's cached CPU CLIPTextEmbedder once, outside the loop.
+    text_embedder = CLIPTextEmbedder(FLAGS.clip_ckpt, FLAGS.clip_bpe_path)
 
     # Train and validate without environment rollouts. Test mode logs only to the console.
     train_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "train.csv"))
+    val_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "validation.csv"))
     first_time = time.time()
     last_time = time.time()
     start_step = int(jax.device_get(train_state.step))
@@ -181,10 +235,11 @@ def main(_):
         dynamic_ncols=True,
     ):
         train_batch, prompts = next(train_iterator)
-        # TODO: Encode prompts and attach task_vec_clip before device_put; the loss requires it.
+        train_batch["task_vec_clip"] = text_embedder.encode(prompts)
         sharded_train_batch = jax.device_put(train_batch, data_sharding)
         train_state, update_info = train_state.train_step(sharded_train_batch)
 
+        metrics = {}
         if step % FLAGS.log_interval == 0 or step == FLAGS.train_steps:
             # Synchronize metrics before measuring elapsed time, since JAX dispatch is asynchronous.
             train_metrics = {f"training/{key}": float(value) for key, value in jax.device_get(update_info).items()}
@@ -196,10 +251,20 @@ def main(_):
 
             tqdm.tqdm.write(f"step {step}: " + " | ".join(f"{key}={value:.4g}" for key, value in train_metrics.items()))
             if train_logger is not None:
-                wandb.log(train_metrics, step=step)
+                metrics.update(train_metrics)
                 train_logger.log(train_metrics, step=step)
 
-        # TODO: Periodically sync TrainState to agent, switch to eval, and log each validation split's loss.
+        if FLAGS.validation_interval > 0 and (step % FLAGS.validation_interval == 0 or step == FLAGS.train_steps):
+            val_metrics = validate(train_state, val_loaders, text_embedder, data_sharding)
+            tqdm.tqdm.write(f"step {step}: " + " | ".join(f"{key}={value:.4g}" for key, value in val_metrics.items()))
+            if val_logger is not None:
+                metrics.update(val_metrics)
+                val_logger.log(val_metrics, step=step)
+
+        if not FLAGS.test and metrics:
+            wandb.log(metrics, step=step)
+
+        # Save rolling and periodic checkpoints and model exports.
         if not FLAGS.test and (step % FLAGS.latest_checkpoint_interval == 0 or step == FLAGS.train_steps):
             save_latest_trainstate(train_state, FLAGS.save_dir)
 
@@ -212,6 +277,7 @@ def main(_):
 
     if train_logger is not None:
         train_logger.close()
+        val_logger.close()
         wandb.finish()
 
 
