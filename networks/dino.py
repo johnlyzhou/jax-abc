@@ -6,11 +6,11 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from networks.activations import GELU
 from utils.train_state import Constant
 
 kernel_init = nnx.initializers.truncated_normal(stddev=0.02, lower=-100.0, upper=100.0)
 bias_init = nnx.initializers.zeros
-torch_gelu = partial(nnx.gelu, approximate=False)
 
 # Common defaults for Dino/PyTorch.
 Linear = partial(nnx.Linear, kernel_init=kernel_init, bias_init=bias_init)
@@ -46,10 +46,11 @@ class LayerScale(nnx.Module):
 class DinoMLP(nnx.Module):
     def __init__(self, dim: int, hidden: int, rngs: nnx.Rngs):
         self.fc1 = Linear(dim, hidden, rngs=rngs)
+        self.act = GELU(approximate=False)
         self.fc2 = Linear(hidden, dim, rngs=rngs)
 
     def __call__(self, x):
-        return self.fc2(torch_gelu(self.fc1(x)))
+        return self.fc2(self.act(self.fc1(x)))
 
 
 class LinearKMaskedBias(nnx.Module):
@@ -141,7 +142,21 @@ class DinoAttention(nnx.Module):
             q = self.apply_rope(q, sin, cos)
             k = self.apply_rope(k, sin, cos)
 
-        out = nnx.dot_product_attention(q, k, v)
+        if q.dtype == jnp.bfloat16:
+            # JAX cuDNN implementation requires even sequence lengths.
+            length = q.shape[1]
+            padding = ((0, 0), (0, length % 2), (0, 0), (0, 0))
+            lengths = jnp.full((q.shape[0],), length, dtype=jnp.int32)
+            out = jax.nn.dot_product_attention(
+                jnp.pad(q, padding),
+                jnp.pad(k, padding),
+                jnp.pad(v, padding),
+                query_seq_lengths=lengths,
+                key_value_seq_lengths=lengths,
+                implementation="cudnn",
+            )[:, :length]
+        else:
+            out = jax.nn.dot_product_attention(q, k, v, implementation="xla")
         return self.proj(einops.rearrange(out, "b n nh hd -> b n (nh hd)"))
 
 
