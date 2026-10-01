@@ -49,6 +49,9 @@ class DiTPolicy(nnx.Module):
                 num_heads=config.vit_num_heads,
                 rngs=rngs,
             )
+            if config.dino_dtype not in ("bf16", "fp32"):
+                raise ValueError(f"Unsupported DINO computation dtype: {config.dino_dtype!r}")
+            img_backbone_def.set_bfloat16(config.dino_dtype == "bf16")
 
         attn_pool_queries_def = nnx.Dict(
             {
@@ -187,9 +190,6 @@ class DiTPolicy(nnx.Module):
         batch: dict,
         noise: jax.Array | None = None,
         t: jax.Array | None = None,
-        max_action_prefix: int = 0,
-        p_prefix_cond: float = 1.0,
-        prefix_noise_scale: float = 0.0,
     ):
         """Compute flow-matching training loss with optional action prefix conditioning.
 
@@ -202,10 +202,11 @@ class DiTPolicy(nnx.Module):
                 state_is_masked: optional boolean mask of shape (B,), turns off prefix conditioning for those examples.
             noise: Base noise of shape (B, T, action_dim), sampled from standard Gaussian if None.
             t: Diffusion timesteps of shape (B, 1, 1), sampled from a uniform distribution [0, 1] if None.
-            max_action_prefix: Upper bound (exclusive) on sampled prefix lengths; 0 turns off prefix conditioning.
-            p_prefix_cond: Probability of applying prefix conditioning to an unmasked example.
-            prefix_noise_scale: Standard deviation of Gaussian noise added to prefix actions.
         """
+        max_action_prefix = self.config.max_action_prefix
+        p_prefix_cond = self.config.p_prefix_cond
+        prefix_noise_scale = self.config.prefix_noise_scale
+
         state = batch["state"]
         actions = batch["actions"]
         B, T, action_dim = actions.shape
@@ -313,7 +314,7 @@ class DiTPolicy(nnx.Module):
 
 
 def get_config():
-    """Return ABC-DiT architecture and optimizer defaults."""
+    """Return ABC-DiT architecture, loss, and optimizer defaults."""
     config = ml_collections.ConfigDict(
         dict(
             hidden_size=1536,
@@ -327,12 +328,20 @@ def get_config():
             task_embed_dim=512,
             # Vision backbone: "dinov3" or "clip"
             vision_backbone="dinov3",
+            # Backbone computation: "bf16" or "fp32"; parameters remain FP32.
+            dino_dtype="bf16",
             vit_embed_dim=768,
             vit_depth=12,
             vit_num_heads=12,
             vision_pool_num_queries=12,
             vision_pool_num_heads=8,
             vision_pool_mlp_ratio=4,
+            # Exclusive upper bound on prefix lengths; zero disables prefix conditioning.
+            max_action_prefix=0,
+            # Probability of prefix conditioning for examples with unmasked state.
+            p_prefix_cond=1.0,
+            # Standard deviation of noise added to prefix actions.
+            prefix_noise_scale=0.0,
             # AdamW with linear warmup followed by a constant learning rate.
             learning_rate=1e-4,
             lr_warmup_steps=1000,

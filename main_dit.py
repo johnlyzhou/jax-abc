@@ -108,7 +108,7 @@ def validation_step(train_state, batch):
     """Evaluate a batch and advance evaluation state using the cached model graph."""
     agent = nnx.merge(train_state.model_def, train_state.state)
     agent.eval()
-    loss, _ = agent(batch)
+    loss, _ = train_state.loss_fn(agent, batch)
     return train_state.replace(state=nnx.state(agent)), loss
 
 
@@ -156,7 +156,6 @@ def main(_):
         with open(os.path.join(FLAGS.save_dir, "flags.json"), "w") as f:
             json.dump(flag_dict, f)
         # FLAGS.agent is included in flags.json and checkpoint model_config.
-        # TODO: Include flow settings once they are wired in.
 
     if FLAGS.checkpoint_interval is None:
         FLAGS.checkpoint_interval = FLAGS.train_steps
@@ -172,11 +171,9 @@ def main(_):
         restore_model_state(agent.networks["img_backbone"].dinov3_model, dino_checkpoint["state"])
         del dino_checkpoint
         print(f"Loaded pretrained DINO weights from {dino_path}")
-    # TODO: Expose the backbone BF16 computation option and apply it before tracing.
 
     # Initialize train state.
     tx = agent.configure_optimizers()
-    # TODO: Configure max_action_prefix, p_prefix_cond, and prefix_noise_scale in this loss callback.
     train_state = TrainState.create(agent, tx=tx, loss_fn=lambda model, batch: model(batch))
     norm_stats = None
     if FLAGS.restore_path is not None:
