@@ -108,27 +108,30 @@ def validation_step(train_state, batch):
     """Evaluate a batch and advance evaluation state using the cached model graph."""
     agent = nnx.merge(train_state.model_def, train_state.state)
     agent.eval()
-    loss, _ = train_state.loss_fn(agent, batch)
-    return train_state.replace(state=nnx.state(agent)), loss
+    _, info = train_state.loss_fn(agent, batch, validation=True)
+    return train_state.replace(state=nnx.state(agent)), info
 
 
 def validate(train_state, val_loaders, text_embedder, data_sharding):
-    """Average validation loss over examples in each dataset split."""
+    """Average agent validation metrics over examples in each dataset split."""
     # Advance evaluation RNGs across batches without replacing the training state.
-    eval_state = train_state
+    val_state = train_state
     metrics = {}
     for name, loader in val_loaders.items():
-        total_loss = 0.0
+        totals = {}
         num_examples = 0
         for batch, prompts in loader:
             batch["task_vec_clip"] = text_embedder.encode(prompts)
             batch_size = batch["actions"].shape[0]
-            eval_state, loss = validation_step(eval_state, jax.device_put(batch, data_sharding))
-            total_loss += float(jax.device_get(loss)) * batch_size
+            val_state, info = validation_step(val_state, jax.device_put(batch, data_sharding))
+            for key, value in jax.device_get(info).items():
+                totals[key] = totals.get(key, 0.0) + float(value) * batch_size
             num_examples += batch_size
         if num_examples == 0:
             tqdm.tqdm.write(f"Validation split {name} has no full batches; reporting NaN.")
-        metrics[f"validation/{name}/loss"] = total_loss / num_examples if num_examples else float("nan")
+            metrics[f"validation/{name}/loss"] = float("nan")
+        else:
+            metrics.update({f"validation/{name}/{key}": value / num_examples for key, value in totals.items()})
     return metrics
 
 
@@ -174,7 +177,7 @@ def main(_):
 
     # Initialize train state.
     tx = agent.configure_optimizers()
-    train_state = TrainState.create(agent, tx=tx, loss_fn=lambda model, batch: model(batch))
+    train_state = TrainState.create(agent, tx=tx, loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs))
     norm_stats = None
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)

@@ -190,8 +190,10 @@ class DiTPolicy(nnx.Module):
         batch: dict,
         noise: jax.Array | None = None,
         t: jax.Array | None = None,
+        *,
+        validation: bool = False,
     ):
-        """Compute flow-matching training loss with optional action prefix conditioning.
+        """Compute flow loss and action MSE at validation.
 
         Args:
             batch: Training batch dictionary.
@@ -202,6 +204,7 @@ class DiTPolicy(nnx.Module):
                 state_is_masked: optional boolean mask of shape (B,), turns off prefix conditioning for those examples.
             noise: Base noise of shape (B, T, action_dim), sampled from standard Gaussian if None.
             t: Diffusion timesteps of shape (B, 1, 1), sampled from a uniform distribution [0, 1] if None.
+            validation: Disable prefixes and log generation MSE.
         """
         max_action_prefix = self.config.max_action_prefix
         p_prefix_cond = self.config.p_prefix_cond
@@ -218,7 +221,7 @@ class DiTPolicy(nnx.Module):
             t = jax.random.uniform(self.rngs.training(), (B, 1, 1))
 
         # Sample action prefix mask and set diffusion time to 0 for prefix actions.
-        if max_action_prefix > 0 and p_prefix_cond > 0.0:
+        if not validation and max_action_prefix > 0 and p_prefix_cond > 0.0:
             apply_prefix = jax.random.uniform(self.rngs.training(), (B,)) < p_prefix_cond
             if "state_is_masked" in batch:
                 apply_prefix = apply_prefix & ~batch["state_is_masked"]
@@ -249,10 +252,14 @@ class DiTPolicy(nnx.Module):
         else:
             loss = jnp.mean((pred_vel - vel) ** 2)
 
-        return loss, {
+        info = {
             "loss": loss,
             "prefix_frac": jnp.mean(prefix_mask) if prefix_mask is not None else 0.0,
         }
+        if validation:
+            sampled_actions = self.sample_actions(batch, num_steps=self.config.num_diffusion_steps)
+            info["mse"] = jnp.mean((sampled_actions - actions) ** 2)
+        return loss, info
 
     def sample_actions(
         self,
@@ -345,8 +352,10 @@ def get_config():
             adam_epsilon=1e-8,
             max_grad_norm=10.0,
             vision_lr_scale=1.0,
+            # Action sampling for validation.
+            num_diffusion_steps=10,
             # RTC-style prefix conditioning.
-            max_action_prefix=0,  # Exclusive upper bound on prefix lengths.
+            max_action_prefix=8,  # Exclusive upper bound on prefix lengths.
             p_prefix_cond=1.0,  # Probability of prefix conditioning for examples with unmasked state.
             prefix_noise_scale=0.0,  # Standard deviation of noise added to prefix actions.
         )
