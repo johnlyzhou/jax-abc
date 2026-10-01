@@ -1,5 +1,3 @@
-"""Run offline imitation learning."""
-
 import glob
 import json
 import os
@@ -138,9 +136,6 @@ def main(_):
 
     # Replicate model state and shard batches across visible devices.
     devices = jax.devices()
-    # Batch divisibility is enforced by device_put below.
-    if jax.process_count() != 1:
-        raise ValueError("DiT training assumes one process owns all visible devices.")
     mesh = Mesh(devices, axis_names=("dp",))
     model_sharding = NamedSharding(mesh, PartitionSpec())
     data_sharding = NamedSharding(mesh, PartitionSpec("dp"))
