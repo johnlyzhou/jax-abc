@@ -12,6 +12,7 @@ import torch
 import tqdm
 import wandb
 from abc_minimal.config import TrainConfig as ABCTrainConfig
+from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from ml_collections import config_flags
@@ -100,7 +101,9 @@ def main(_):
     # Set up loggers.
     if not FLAGS.test:
         exp_name = get_exp_name(FLAGS.seed)
-        setup_wandb(project=FLAGS.project, group=FLAGS.run_group, name=exp_name)
+        setup_wandb(
+            project=FLAGS.project, group=FLAGS.run_group, name=exp_name, mode=os.environ.get("WANDB_MODE", "online")
+        )
 
         FLAGS.save_dir = os.path.join(FLAGS.save_dir, wandb.run.project, FLAGS.run_group, exp_name)
         os.makedirs(FLAGS.save_dir, exist_ok=True)
@@ -131,8 +134,7 @@ def main(_):
         # The restore helper has verified that the path matches exactly one directory.
         restore_dir = Path(glob.glob(FLAGS.restore_path)[0])
         run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
-        with open(run_dir / "norm_stats.json") as f:
-            norm_stats = json.load(f)
+        norm_stats = load_norm_stats(run_dir / "norm_stats.json")
 
     # Replicate model state and shard batches across visible devices.
     devices = jax.devices()
@@ -164,7 +166,7 @@ def main(_):
 
     if not FLAGS.test:
         with open(os.path.join(FLAGS.save_dir, "norm_stats.json"), "w") as f:
-            json.dump(norm_stats, f)
+            json.dump(jax.tree.map(lambda value: value.tolist(), norm_stats), f)
 
     # TODO: Construct the reference's cached CPU CLIPTextEmbedder once, outside the loop.
 
