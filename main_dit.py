@@ -39,8 +39,9 @@ flags.DEFINE_string("project", "ABC-DiT", "WandB project name.")
 flags.DEFINE_string("run_group", "Debug", "WandB run group.")
 flags.DEFINE_integer("seed", 0, "Random seed.")
 flags.DEFINE_string("save_dir", "exp/", "Save directory.")
-flags.DEFINE_string("restore_path", None, "Restore path.")
+flags.DEFINE_string("restore_path", None, "Directory containing a full TrainState checkpoint to resume.")
 flags.DEFINE_integer("restore_epoch", None, "Restore epoch.")
+flags.DEFINE_string("restore_model_path", None, "Model-parameter checkpoint file; starts a fresh optimizer and step 0.")
 
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 100, "Logging interval.")
@@ -135,6 +136,8 @@ def main(_):
     """Initialize DiT training and log periodic update metrics."""
     jax.config.update("jax_default_matmul_precision", "highest")  # Keep FP32 matmul/conv precision.
     config = FLAGS.agent
+    if FLAGS.restore_path is not None and FLAGS.restore_model_path is not None:
+        raise ValueError("Use either --restore_path to resume or --restore_model_path to fine-tune, not both.")
 
     # Set up loggers.
     if not FLAGS.test:
@@ -156,7 +159,16 @@ def main(_):
         FLAGS.save_interval = FLAGS.train_steps
 
     agent = DiTPolicy(FLAGS.seed, config)
-    if FLAGS.restore_path is None and FLAGS.dino_ckpt:
+    norm_stats = None
+    if FLAGS.restore_model_path is not None:
+        model_path = Path(FLAGS.restore_model_path).expanduser()
+        with model_path.open("rb") as checkpoint_file:
+            model_checkpoint = pickle.load(checkpoint_file)
+        restore_model_state(agent, model_checkpoint["state"])
+        norm_stats = load_norm_stats(model_path.parent / "norm_stats.json")
+        del model_checkpoint
+        print(f"Loaded model weights from {model_path}; starting at optimizer step 0")
+    elif FLAGS.restore_path is None and FLAGS.dino_ckpt:
         dino_path = Path(FLAGS.dino_ckpt).expanduser()
         with dino_path.open("rb") as checkpoint_file:
             dino_checkpoint = pickle.load(checkpoint_file)
@@ -171,7 +183,6 @@ def main(_):
         tx=tx,
         loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs),
     )
-    norm_stats = None
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
         train_state.update(agent)
