@@ -256,14 +256,14 @@ class DiTPolicy(nnx.Module):
             "loss": loss,
             "prefix_frac": jnp.mean(prefix_mask) if prefix_mask is not None else 0.0,
         }
-        if not validation:
-            # masked_mse broadcasts the token mask across action coordinates.
-            info["grad_weight"] = (
-                jnp.sum(~prefix_mask) * action_dim if prefix_mask is not None else jnp.asarray(actions.size)
-            )
+
         if validation:
             sampled_actions = self.sample_actions(batch, num_steps=self.config.num_diffusion_steps)
             info["mse"] = jnp.mean((sampled_actions - actions) ** 2)
+        else:
+            # Log gradient weight for gradient accumulation.
+            info["grad_weight"] = jnp.sum(~prefix_mask) if prefix_mask is not None else actions.size // action_dim
+
         return loss, info
 
     def sample_actions(
