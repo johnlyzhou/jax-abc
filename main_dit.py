@@ -137,6 +137,8 @@ def validate(train_state, val_loaders, text_embedder, data_sharding):
 
 def main(_):
     """Initialize DiT training and log periodic update metrics."""
+    # Keep FP32 matmul/conv precision.
+    jax.config.update("jax_default_matmul_precision", "highest")
     config = FLAGS.agent
     if FLAGS.log_interval <= 0:
         raise ValueError("log_interval must be positive")
