@@ -199,7 +199,6 @@ def main(_):
         agent,
         tx=tx,
         loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs),
-        filter_fn=agent.configure_filters(),
     )
     norm_stats = None
     if FLAGS.restore_path is not None:

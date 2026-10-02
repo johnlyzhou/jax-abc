@@ -5,12 +5,10 @@ import optax
 from flax import nnx
 from jax import numpy as jnp
 
-from networks.clip import CLIP_VISION_OUTPUT_DIM
 from networks.dino import DinoVisionBackbone
 from networks.dit import AttentionPoolBlock, DiffusionTransformer
 from networks.embeddings import TimestepEmbedder
 from utils.math import masked_mse
-from utils.train_state import default_filter
 
 
 class DiTPolicy(nnx.Module):
@@ -38,9 +36,6 @@ class DiTPolicy(nnx.Module):
         )
 
         # Image processing.
-        img_global_dim = CLIP_VISION_OUTPUT_DIM if config.vision_backbone == "clip" else config.vit_embed_dim
-        img_proj_def = nnx.Linear(img_global_dim, H, rngs=rngs)
-
         if config.vision_backbone == "clip":
             raise NotImplementedError
         else:
@@ -92,7 +87,6 @@ class DiTPolicy(nnx.Module):
             time_embedder=time_embedder_def,
             task_to_hidden=task_to_hidden_def,
             cond_proj=cond_proj_def,
-            img_proj=img_proj_def,
             img_backbone=img_backbone_def,
             attn_pool_queries=attn_pool_queries_def,
             attn_pool=attn_pool_def,
@@ -100,10 +94,6 @@ class DiTPolicy(nnx.Module):
             vision_camera_embed=vision_camera_embed_def,
             dit=dit_def,
         )
-
-    def configure_filters(self):
-        """Select trainable parameters, excluding the unused image projection."""
-        return nnx.filterlib.All(default_filter, lambda path, _: path[:2] != ("networks", "img_proj"))
 
     def configure_optimizers(self):
         """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
