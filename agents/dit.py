@@ -44,6 +44,7 @@ class DiTPolicy(nnx.Module):
                 depth=config.vit_depth,
                 num_heads=config.vit_num_heads,
                 rngs=rngs,
+                remat_policy=config.get("dino_remat_policy"),
             )
             if config.dino_dtype not in ("bf16", "fp32"):
                 raise ValueError(f"Unsupported DINO computation dtype: {config.dino_dtype!r}")
@@ -80,6 +81,7 @@ class DiTPolicy(nnx.Module):
             config.num_heads,
             rngs=rngs,
             mlp_ratio=config.mlp_ratio,
+            remat_policy=config.get("dit_remat_policy"),
         )
 
         self.networks = nnx.Dict(
@@ -329,6 +331,7 @@ def get_config():
             depth=32,
             num_heads=24,
             mlp_ratio=4.0,
+            dit_remat_policy="nothing_saveable",  # JAX checkpoint policy for scanned DiT blocks.
             state_dim=14,
             action_dim=14,
             chunk_length=30,
@@ -337,6 +340,7 @@ def get_config():
             # Visual encoder.
             vision_backbone="dinov3",  # Pretrained backbone model ("dinov3" or "clip").
             dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
+            dino_remat_policy="nothing_saveable",  # Checkpoint policy for scanned DINO blocks.
             vit_embed_dim=768,
             vit_depth=12,
             vit_num_heads=12,

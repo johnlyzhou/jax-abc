@@ -178,8 +178,9 @@ class DinoBlock(nnx.Module):
 class DinoVisionTransformer(nnx.Module):
     N_STORAGE_TOKENS = 4
 
-    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs):
+    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs, remat_policy: str | None = None):
         self.depth = depth
+        self.remat_policy = remat_policy
         token_init = nnx.initializers.normal(stddev=0.02)
 
         self.cls_token = nnx.Param(token_init(rngs.params(), (1, 1, embed_dim)))
@@ -220,6 +221,9 @@ class DinoVisionTransformer(nnx.Module):
             block = nnx.merge(graphdef, block_state)
             return block(x, rope), None
 
+        if self.remat_policy is not None:
+            policy = getattr(jax.checkpoint_policies, self.remat_policy)
+            scan_fn = jax.checkpoint(scan_fn, policy=policy, prevent_cse=False)
         x, _ = jax.lax.scan(scan_fn, x, state, length=self.depth)
         x = self.norm(x)
 
@@ -232,12 +236,13 @@ class DinoVisionTransformer(nnx.Module):
 class DinoVisionBackbone(nnx.Module):
     """Wrapper around DinoVisionTransformer with an optional bf16-cast forward path."""
 
-    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs):
+    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs, remat_policy: str | None = None):
         self.dinov3_model = DinoVisionTransformer(
             embed_dim=embed_dim,
             depth=depth,
             num_heads=num_heads,
             rngs=rngs,
+            remat_policy=remat_policy,
         )
         self.bfloat16 = False
 
