@@ -39,9 +39,9 @@ flags.DEFINE_string("project", "ABC-DiT", "WandB project name.")
 flags.DEFINE_string("run_group", "Debug", "WandB run group.")
 flags.DEFINE_integer("seed", 0, "Random seed.")
 flags.DEFINE_string("save_dir", "exp/", "Save directory.")
-flags.DEFINE_string("restore_path", None, "Directory containing a full TrainState checkpoint to resume.")
-flags.DEFINE_integer("restore_epoch", None, "Restore epoch.")
-flags.DEFINE_string("restore_model_path", None, "Model-parameter checkpoint file; starts a fresh optimizer and step 0.")
+flags.DEFINE_string("restore_path", None, "Full TrainState checkpoint directory path.")
+flags.DEFINE_integer("restore_epoch", None, "Epoch of TrainState checkpoint to restore.")
+flags.DEFINE_string("restore_model_path", None, "Model-only checkpoint file path.")
 
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 100, "Logging interval.")
@@ -158,7 +158,9 @@ def main(_):
     if FLAGS.save_interval is None:
         FLAGS.save_interval = FLAGS.train_steps
 
+    # Initialize agent and restore model params or full TrainState checkpoint.
     agent = DiTPolicy(FLAGS.seed, config)
+
     norm_stats = None
     if FLAGS.restore_model_path is not None:
         model_path = Path(FLAGS.restore_model_path).expanduser()
@@ -167,14 +169,14 @@ def main(_):
         restore_model_state(agent, model_checkpoint["state"])
         norm_stats = load_norm_stats(model_path.parent / "norm_stats.json")
         del model_checkpoint
-        print(f"Loaded model weights from {model_path}; starting at optimizer step 0")
+        print(f"Loaded pretrained model weights from {model_path}.")
     elif FLAGS.restore_path is None and FLAGS.dino_ckpt:
         dino_path = Path(FLAGS.dino_ckpt).expanduser()
         with dino_path.open("rb") as checkpoint_file:
             dino_checkpoint = pickle.load(checkpoint_file)
         restore_model_state(agent.networks["img_backbone"].dinov3_model, dino_checkpoint["state"])
         del dino_checkpoint
-        print(f"Loaded pretrained DINO weights from {dino_path}")
+        print(f"Loaded pretrained DINO weights from {dino_path}.")
 
     # Initialize train state.
     tx = agent.configure_optimizers()
