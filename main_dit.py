@@ -166,7 +166,11 @@ def main(_):
 
     # Initialize train state.
     tx = agent.configure_optimizers()
-    train_state = GradAccTrainState.create(agent, tx=tx, loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs))
+    train_state = GradAccTrainState.create(
+        agent,
+        tx=tx,
+        loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs),
+    )
     norm_stats = None
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
