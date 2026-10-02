@@ -49,19 +49,17 @@ flags.DEFINE_integer("latest_checkpoint_interval", 100000, "Rolling recovery-che
 flags.DEFINE_integer("checkpoint_interval", 20000, "Periodic TrainState checkpoint interval.")
 flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
 
-flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
-flags.DEFINE_integer("batch_size", 90, "Global batch size per optimizer update, including accumulation.")
-flags.DEFINE_integer("per_device_batch_size", None, "Microbatch size per GPU; defaults to no accumulation.")
-flags.DEFINE_integer("num_workers", 0, "Number of ABC data-loading workers.")
-flags.DEFINE_string(
-    "dino_ckpt",
-    "checkpoints/dinov3_vitb16_nnx.pkl",
-    "Converted NNX DINO checkpoint",
-)
-flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Converted NNX CLIP text checkpoint.")
+flags.DEFINE_string("dino_ckpt", "checkpoints/dinov3_vitb16_nnx.pkl", "Converted DINO checkpoint")
+flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Converted CLIP text checkpoint.")
 flags.DEFINE_string("clip_bpe_path", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP BPE vocabulary path.")
-flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task"], "ABC dataset mixture.")
+
+flags.DEFINE_integer("batch_size", 4096, "Global batch size per optimizer update, including accumulation.")
+flags.DEFINE_integer("batch_size_per_device", 64, "Microbatch size per GPU.")
+flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
+
+flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
+flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task"], "ABC dataset mixture.")
 flags.DEFINE_float("mask_state_ratio", 0.1, "Probability of masking proprioceptive state during training.")
 
 config_flags.DEFINE_config_file("agent", "agents/dit.py", lock_config=False)
@@ -133,37 +131,10 @@ def validate(train_state, val_loaders, text_embedder, data_sharding):
     return metrics
 
 
-def accumulation_layout(global_batch_size, per_device_batch_size, num_devices):
-    """Return the microbatch size across devices and accumulation factor."""
-    if global_batch_size <= 0 or num_devices <= 0:
-        raise ValueError("Batch size and device count must be positive")
-    if per_device_batch_size is None:
-        if global_batch_size % num_devices:
-            raise ValueError("Global batch size must be divisible by the device count")
-        per_device_batch_size = global_batch_size // num_devices
-    if per_device_batch_size <= 0:
-        raise ValueError("per_device_batch_size must be positive")
-    microbatch_size = per_device_batch_size * num_devices
-    if global_batch_size % microbatch_size:
-        raise ValueError("Global batch size must be divisible by per_device_batch_size * device count")
-    return microbatch_size, global_batch_size // microbatch_size
-
-
 def main(_):
     """Initialize DiT training and log periodic update metrics."""
     jax.config.update("jax_default_matmul_precision", "highest")  # Keep FP32 matmul/conv precision.
     config = FLAGS.agent
-    devices = jax.devices()
-    microbatch_size, accumulation_steps = accumulation_layout(
-        FLAGS.batch_size, FLAGS.per_device_batch_size, len(devices)
-    )
-    if FLAGS.log_interval <= 0:
-        raise ValueError("log_interval must be positive")
-    if FLAGS.latest_checkpoint_interval <= 0:
-        raise ValueError("latest_checkpoint_interval must be positive")
-
-    if FLAGS.restore_path is not None and FLAGS.restore_epoch is None:
-        raise ValueError("--restore_epoch is required when --restore_path is set; use 0 for a latest/ checkpoint.")
 
     # Set up loggers.
     if not FLAGS.test:
@@ -204,6 +175,14 @@ def main(_):
         run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
         norm_stats = load_norm_stats(run_dir / "norm_stats.json")
 
+    # Compute microbatch sizes and gradient accumulation steps.
+    devices = jax.devices()
+    microbatch_size = FLAGS.batch_size_per_device * len(devices)
+    accumulation_steps = FLAGS.batch_size // microbatch_size
+    global_batch_size = microbatch_size * accumulation_steps
+    print(f"Microbatch size {microbatch_size} accumulated over {accumulation_steps} steps = {global_batch_size}.")
+    assert global_batch_size == FLAGS.batch_size, f"Could not match requested batch size {FLAGS.batch_size}"
+
     # Replicate model state and shard batches across visible devices.
     mesh = Mesh(devices, axis_names=("dp",))
     model_sharding = NamedSharding(mesh, PartitionSpec())
@@ -211,7 +190,6 @@ def main(_):
     accumulation_sharding = NamedSharding(mesh, PartitionSpec(None, "dp"))
     train_state = jax.device_put(train_state, model_sharding)
     print(f"Sharding across devices: {devices}")
-    print(f"Global batch: {FLAGS.batch_size}; microbatch: {microbatch_size}; accumulation steps: {accumulation_steps}")
 
     train_loader, val_loaders, norm_stats = prepare_dataset(
         config,
