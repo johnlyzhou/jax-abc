@@ -79,12 +79,8 @@ def prepare_dataset(
     resume_step: int = 0,
     norm_stats: dict | None = None,
 ):
-    """Build ABC train/validation loaders and return their shared normalization stats.
+    """Build ABC train/validation loaders and return their shared normalization stats."""
 
-    Keep native sampling, image augmentation, and backbone-specific normalization.
-    Batches remain on the host with prompts separate, ready for text encoding
-    before device placement. On resume, pass the restored step and norm_stats.
-    """
     data_config = ABCTrainConfig(
         policy="dit",
         cache_root=str(Path(cache_root).expanduser()),
@@ -95,6 +91,7 @@ def prepare_dataset(
         mixture_preset=mixture_preset,
         val_batches=val_batches,
     )
+
     # The native loader only needs these architecture fields from its model config.
     for name in ("state_dim", "action_dim", "chunk_length", "camera_keys", "vision_backbone"):
         setattr(data_config.model, name, getattr(config, name))
@@ -114,8 +111,7 @@ def validation_step(train_state, batch):
 
 def validate(train_state, val_loaders, text_embedder, data_sharding):
     """Average agent validation metrics over examples in each dataset split."""
-    # Advance evaluation RNGs across batches without replacing the training state.
-    val_state = train_state
+    val_state = train_state  # Advance evaluation RNGs across batches without replacing the training state.
     metrics = {}
     for name, loader in val_loaders.items():
         totals = {}
@@ -137,8 +133,7 @@ def validate(train_state, val_loaders, text_embedder, data_sharding):
 
 def main(_):
     """Initialize DiT training and log periodic update metrics."""
-    # Keep FP32 matmul/conv precision.
-    jax.config.update("jax_default_matmul_precision", "highest")
+    jax.config.update("jax_default_matmul_precision", "highest")  # Keep FP32 matmul/conv precision.
     config = FLAGS.agent
     if FLAGS.log_interval <= 0:
         raise ValueError("log_interval must be positive")
@@ -160,7 +155,6 @@ def main(_):
         flag_dict = get_flag_dict()
         with open(os.path.join(FLAGS.save_dir, "flags.json"), "w") as f:
             json.dump(flag_dict, f)
-        # FLAGS.agent is included in flags.json and checkpoint model_config.
 
     if FLAGS.checkpoint_interval is None:
         FLAGS.checkpoint_interval = FLAGS.train_steps
@@ -184,7 +178,6 @@ def main(_):
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
         train_state.update(agent)
-        # The restore helper has verified that the path matches exactly one directory.
         restore_dir = Path(glob.glob(FLAGS.restore_path)[0])
         run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
         norm_stats = load_norm_stats(run_dir / "norm_stats.json")
@@ -220,7 +213,7 @@ def main(_):
 
     text_embedder = CLIPTextEmbedder(FLAGS.clip_ckpt, FLAGS.clip_bpe_path)
 
-    # Train and validate without environment rollouts. Test mode logs only to the console.
+    # Train and validation loop.
     train_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "train.csv"))
     val_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "validation.csv"))
     first_time = time.time()
