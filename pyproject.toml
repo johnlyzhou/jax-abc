@@ -35,11 +35,13 @@ include = ["agents*", "networks*", "datasets*", "utils*"]
 
 [tool.ruff]
 extend-exclude = ["*.ipynb"]
+fix = true
 line-length = 120
 target-version = "py311"
 
 [tool.ruff.lint]
 extend-select = ["D", "I"]
+fixable = ["I", "F401"]
 
 [tool.ruff.lint.per-file-ignores]
 "utils/train_state.py" = ["E731"]
