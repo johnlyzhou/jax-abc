@@ -10,6 +10,7 @@ from networks.dino import DinoVisionBackbone
 from networks.dit import AttentionPoolBlock, DiffusionTransformer
 from networks.embeddings import TimestepEmbedder
 from utils.math import masked_mse
+from utils.train_state import default_filter
 
 
 class DiTPolicy(nnx.Module):
@@ -99,6 +100,10 @@ class DiTPolicy(nnx.Module):
             vision_camera_embed=vision_camera_embed_def,
             dit=dit_def,
         )
+
+    def configure_filters(self):
+        """Select trainable parameters, excluding the unused image projection."""
+        return nnx.filterlib.All(default_filter, lambda path, _: path[:2] != ("networks", "img_proj"))
 
     def configure_optimizers(self):
         """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
