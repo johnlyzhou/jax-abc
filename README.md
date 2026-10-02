@@ -45,3 +45,41 @@ CUDA_VISIBLE_DEVICES=3 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m scripts.che
 The second command needs the downloaded HF/NNX DINO checkpoints and a normalized NHWC float32 image array; checkpoint paths are configurable with `--torch-ckpt` and `--jax-ckpt`. It verifies every converted tensor and reports feature and optional gradient errors. The six-image array above is a local diagnostic artifact, not a tracked dataset. Historical experimental results and reported backbone errors apply to the tested CUDA/JAX/Torch stack; kernel selection can change with hardware, shapes, and library versions.
 
 Before reversion, validation of the experimental changes also passed the matched-weight reduced-policy forward/gradient checks, CLIP conversion/tokenization/embedding checks, and full-model training plus validation on two GPUs. At global batch size 2, the experimental local benchmark measured about 441 ms per training step versus 427 ms previously (about 3% slower), with validation approximately 182 ms in both; compilation and data/CLIP work are excluded.
+
+## Gradient accumulation
+
+`--batch_size` is the global batch per optimizer update. Set `--per_device_batch_size`
+for the number of examples processed by each GPU in one microbatch; omitting it
+preserves one microbatch per update. The runner requires exact divisibility:
+
+```text
+accumulation_steps = batch_size / (number_of_GPUs * per_device_batch_size)
+```
+
+For example, `--batch_size=1024 --per_device_batch_size=32` on four GPUs performs
+8 forward/backward microbatches per optimizer update. The loader supplies those
+microbatches individually; the runner stacks their inputs on a leading accumulation
+axis and shards the next axis across GPUs. Validation uses the microbatch size.
+
+`GradAccTrainState` consumes an optional scalar, nonnegative `info["grad_weight"]`
+(default `1.0`). It accumulates weighted gradients in at least FP32, divides by
+the total weight, and calls the agent's configured optimizer once. DiT supplies
+the number of valid action coordinates, preserving the global masked-MSE objective
+when prefix lengths differ. The weight is auxiliary metadata, not differentiated.
+The reported loss uses the same weights; other loss metrics are averaged across
+microbatches. The reserved `grad_weight` field is consumed rather than logged.
+
+Parameters stay fixed during accumulation, while RNG and other mutable state
+advance per microbatch. Gradient clipping, AdamW, LR scheduling, and the training
+step counter advance once per optimizer update. Checkpoints contain completed
+updates, and the runner converts that count into the loader's microbatch offset
+when resuming. Accumulation keeps only one microbatch's activation graph live, but
+stores the full update's input arrays and an accumulated gradient; remeasure the
+per-device memory limit when enabling it.
+
+Run the small deterministic equivalence checks with:
+
+```bash
+JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
+  python -m scripts.check_grad_acc
+```

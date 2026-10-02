@@ -134,6 +134,76 @@ class TrainState(flax.struct.PyTreeNode):
         nnx.update(model, self.state)
 
 
+class GradAccTrainState(TrainState):
+    """Apply one optimizer update over a leading axis of microbatches.
+
+    Every batch array must have shape ``[K, B, ...]``, where ``K`` is the
+    number of microbatches and ``B`` is the batch size across all devices per
+    microbatch. Stack ordinary batches along axis 0; even ``K=1`` requires
+    this axis. The loss function receives one ordinary ``[B, ...]`` batch
+    at a time. For data parallelism, use ``PartitionSpec(None, "dp")`` to
+    shard axis 1 while leaving the microbatch axis unsharded. For example,
+    2 devices with 32 examples each and a global batch of 512 give
+    ``K=8`` and ``B=64``.
+
+    Loss auxiliary output may include a scalar, nonnegative ``grad_weight``
+    (default 1.0). Gradients and loss are weighted by it; other metrics are
+    averaged over microbatches. Parameters stay fixed while mutable model state,
+    including RNG counters, advances. Accumulation uses at least FP32.
+    """
+
+    @override
+    def compute_update(self, model, batch):
+        """Accumulate weighted gradients, normalize, then apply the optimizer once."""
+        leaves = jax.tree.leaves(batch)
+        if not leaves or leaves[0].ndim < 2 or leaves[0].shape[0] == 0:
+            raise ValueError("Expected nonempty [microbatches, batch, ...] inputs")
+        num_microbatches = leaves[0].shape[0]
+        if any(x.ndim < 2 or x.shape[0] != num_microbatches for x in leaves):
+            raise ValueError("All batch leaves must have the same microbatch axis")
+        graph, params, mutable = nnx.split(model, self.filter_fn, ...)
+        diff_state = nnx.DiffState(0, self.filter_fn)
+
+        def micro_step(mutable, microbatch):
+            micro_model = nnx.merge(graph, params, mutable)
+            (loss, info), grads = nnx.value_and_grad(self.loss_fn, argnums=diff_state, has_aux=True)(
+                micro_model, microbatch
+            )
+            info = dict(info)
+            weight = jax.lax.stop_gradient(jnp.asarray(info.pop("grad_weight", 1.0), dtype=jnp.float32))
+            if weight.ndim != 0:
+                raise ValueError("grad_weight must be a scalar")
+            info.pop("loss", None)
+            info = jax.tree.map(lambda x: jnp.asarray(x, dtype=jnp.float32), info)
+            grads = jax.tree.map(lambda g: g.astype(jnp.promote_types(g.dtype, jnp.float32)) * weight, grads)
+            _, _, mutable = nnx.split(micro_model, self.filter_fn, ...)
+            return mutable, grads, jnp.asarray(loss, dtype=jnp.float32) * weight, weight, info
+
+        carry = micro_step(mutable, jax.tree.map(lambda x: x[0], batch))
+
+        def accumulate(carry, microbatch):
+            mutable, grads, loss, weight, info = carry
+            mutable, new_grads, new_loss, new_weight, new_info = micro_step(mutable, microbatch)
+            return (
+                mutable,
+                jax.tree.map(jnp.add, grads, new_grads),
+                loss + new_loss,
+                weight + new_weight,
+                jax.tree.map(jnp.add, info, new_info),
+            ), None
+
+        (mutable, grads, loss, weight, info), _ = jax.lax.scan(accumulate, carry, jax.tree.map(lambda x: x[1:], batch))
+        denominator = jnp.where(weight > 0, weight, 1.0)
+        grads = jax.tree.map(lambda g: g / denominator, grads)
+        loss = loss / denominator
+        info = jax.tree.map(lambda x: x / num_microbatches, info)
+        nnx.update(model, mutable)
+        updates, new_opt_state = self.tx.update(grads, self.opt_state, params)
+        new_params = optax.apply_updates(params, updates)
+        info.update(loss=loss, grad_norm=optax.global_norm(grads), param_norm=optax.global_norm(new_params))
+        return new_params, new_opt_state, loss, info
+
+
 class EMATrainState(TrainState):
     """Augments the base TrainState with EMA weight averaging using Crowson's warmup schedule."""
 

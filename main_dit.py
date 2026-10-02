@@ -7,6 +7,7 @@ from pathlib import Path
 
 import jax
 import ml_collections
+import numpy as np
 import torch
 import tqdm
 import wandb
@@ -22,7 +23,7 @@ from datasets.abc_utils import make_dataloaders
 from networks.clip import CLIPTextEmbedder
 from utils.loggers import CsvLogger, get_exp_name, get_flag_dict, setup_wandb
 from utils.train_state import (
-    TrainState,
+    GradAccTrainState,
     restore_model_state,
     restore_trainstate,
     save_latest_trainstate,
@@ -49,7 +50,8 @@ flags.DEFINE_integer("checkpoint_interval", 20000, "Periodic TrainState checkpoi
 flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
 
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
-flags.DEFINE_integer("batch_size", 90, "Global batch size across visible devices.")
+flags.DEFINE_integer("batch_size", 90, "Global batch size per optimizer update, including accumulation.")
+flags.DEFINE_integer("per_device_batch_size", None, "Microbatch size per GPU; defaults to no accumulation.")
 flags.DEFINE_integer("num_workers", 0, "Number of ABC data-loading workers.")
 flags.DEFINE_string(
     "dino_ckpt",
@@ -131,10 +133,30 @@ def validate(train_state, val_loaders, text_embedder, data_sharding):
     return metrics
 
 
+def accumulation_layout(global_batch_size, per_device_batch_size, num_devices):
+    """Return the microbatch size across devices and accumulation factor."""
+    if global_batch_size <= 0 or num_devices <= 0:
+        raise ValueError("Batch size and device count must be positive")
+    if per_device_batch_size is None:
+        if global_batch_size % num_devices:
+            raise ValueError("Global batch size must be divisible by the device count")
+        per_device_batch_size = global_batch_size // num_devices
+    if per_device_batch_size <= 0:
+        raise ValueError("per_device_batch_size must be positive")
+    microbatch_size = per_device_batch_size * num_devices
+    if global_batch_size % microbatch_size:
+        raise ValueError("Global batch size must be divisible by per_device_batch_size * device count")
+    return microbatch_size, global_batch_size // microbatch_size
+
+
 def main(_):
     """Initialize DiT training and log periodic update metrics."""
     jax.config.update("jax_default_matmul_precision", "highest")  # Keep FP32 matmul/conv precision.
     config = FLAGS.agent
+    devices = jax.devices()
+    microbatch_size, accumulation_steps = accumulation_layout(
+        FLAGS.batch_size, FLAGS.per_device_batch_size, len(devices)
+    )
     if FLAGS.log_interval <= 0:
         raise ValueError("log_interval must be positive")
     if FLAGS.latest_checkpoint_interval <= 0:
@@ -173,7 +195,7 @@ def main(_):
 
     # Initialize train state.
     tx = agent.configure_optimizers()
-    train_state = TrainState.create(agent, tx=tx, loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs))
+    train_state = GradAccTrainState.create(agent, tx=tx, loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs))
     norm_stats = None
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
@@ -183,24 +205,25 @@ def main(_):
         norm_stats = load_norm_stats(run_dir / "norm_stats.json")
 
     # Replicate model state and shard batches across visible devices.
-    devices = jax.devices()
     mesh = Mesh(devices, axis_names=("dp",))
     model_sharding = NamedSharding(mesh, PartitionSpec())
     data_sharding = NamedSharding(mesh, PartitionSpec("dp"))
+    accumulation_sharding = NamedSharding(mesh, PartitionSpec(None, "dp"))
     train_state = jax.device_put(train_state, model_sharding)
     print(f"Sharding across devices: {devices}")
+    print(f"Global batch: {FLAGS.batch_size}; microbatch: {microbatch_size}; accumulation steps: {accumulation_steps}")
 
     train_loader, val_loaders, norm_stats = prepare_dataset(
         config,
         cache_root=FLAGS.cache_root,
-        batch_size=FLAGS.batch_size,
-        train_steps=FLAGS.train_steps,
+        batch_size=microbatch_size,
+        train_steps=FLAGS.train_steps * accumulation_steps,
         seed=FLAGS.seed,
         num_workers=FLAGS.num_workers,
         mixture_preset=FLAGS.mixture_preset,
         val_batches=FLAGS.val_batches,
         mask_state_ratio=FLAGS.mask_state_ratio,
-        resume_step=int(train_state.step),
+        resume_step=int(train_state.step) * accumulation_steps,
         norm_stats=norm_stats,
     )
     print(f"Train batches: {len(train_loader)}")
@@ -229,9 +252,13 @@ def main(_):
         smoothing=0.1,
         dynamic_ncols=True,
     ):
-        train_batch, prompts = next(train_iterator)
-        train_batch["task_vec_clip"] = text_embedder.encode(prompts)
-        sharded_train_batch = jax.device_put(train_batch, data_sharding)
+        microbatches = []
+        for _ in range(accumulation_steps):
+            train_batch, prompts = next(train_iterator)
+            train_batch["task_vec_clip"] = text_embedder.encode(prompts)
+            microbatches.append(train_batch)
+        train_batch = jax.tree.map(lambda *xs: np.stack(xs), *microbatches)
+        sharded_train_batch = jax.device_put(train_batch, accumulation_sharding)
         train_state, update_info = train_state.train_step(sharded_train_batch)
 
         metrics = {}
