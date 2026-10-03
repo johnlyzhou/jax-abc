@@ -140,11 +140,25 @@ class GradAccTrainState(TrainState):
     When batches have unequal masked losses, include a non-negative scalar "grad_weight" to weight the gradients and
     losses before applying the optimizer (default is 1.0). Within a grad accumulation loop, trainable parameters are
     not updated but other mutable states (e.g., RNG counters) are updated.
+
+    To synchronize only after accumulation, set axis_name and call train_step inside shard_map(check_rep=False).
+    B then denotes the local device batch size. Weighted gradient sums and weights are reduced together before
+    normalization, clipping, and the optimizer. RNG keys are folded with the device index for independent draws;
+    base keys are restored and counters advance normally. Other mutable state must remain replicated (or implement
+    its own synchronization). With axis_name=None, the ordinary automatically sharded path is unchanged.
     """
+
+    axis_name: str | None = nonpytree_field(default=None, kw_only=True)
 
     @override
     def compute_update(self, model, batch):
         """Accumulate weighted gradients, normalize, then apply the optimizer once."""
+        if self.axis_name is not None:
+            rng_keys = nnx.state(model, nnx.RngKey)
+            nnx.update(
+                model,
+                jax.tree.map(lambda key: jax.random.fold_in(key, jax.lax.axis_index(self.axis_name)), rng_keys),
+            )
         leaves = jax.tree.leaves(batch)
         num_microbatches = leaves[0].shape[0]
         graph, params, other_state = nnx.split(model, self.filter_fn, ...)
@@ -181,11 +195,16 @@ class GradAccTrainState(TrainState):
         (other_state, grads, loss, weight, info), _ = jax.lax.scan(
             accumulate_fn, carry, jax.tree.map(lambda x: x[1:], batch)
         )
+        if self.axis_name is not None:
+            grads, loss, weight = jax.lax.psum((grads, loss, weight), self.axis_name)
+            info = jax.lax.pmean(info, self.axis_name)
         denominator = jnp.where(weight > 0, weight, 1.0)
         grads = jax.tree.map(lambda g: g / denominator, grads)
         loss = loss / denominator
         info = jax.tree.map(lambda x: x / num_microbatches, info)
         nnx.update(model, other_state)
+        if self.axis_name is not None:
+            nnx.update(model, rng_keys)
         updates, new_opt_state = self.tx.update(grads, self.opt_state, params)
         new_params = optax.apply_updates(params, updates)
         info.update(loss=loss, grad_norm=optax.global_norm(grads), param_norm=optax.global_norm(new_params))

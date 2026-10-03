@@ -7,7 +7,6 @@ from pathlib import Path
 
 import jax
 import ml_collections
-import numpy as np
 import torch
 import tqdm
 import wandb
@@ -15,6 +14,8 @@ from abc_minimal.config import TrainConfig as ABCTrainConfig
 from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
 from flax import nnx
+from jax import numpy as jnp
+from jax.experimental.shard_map import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from ml_collections import config_flags
 
@@ -184,6 +185,7 @@ def main(_):
         agent,
         tx=tx,
         loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs),
+        axis_name="dp",
     )
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
@@ -206,6 +208,17 @@ def main(_):
     data_sharding = NamedSharding(mesh, PartitionSpec("dp"))
     accumulation_sharding = NamedSharding(mesh, PartitionSpec(None, "dp"))
     train_state = jax.device_put(train_state, model_sharding)
+    # Run the scan over microbatches on each device, then psum at the end to sync gradients once per step.
+    train_step = jax.jit(
+        shard_map(
+            lambda state, batch: state.train_step(batch),
+            mesh=mesh,
+            in_specs=(PartitionSpec(), PartitionSpec(None, "dp")),
+            out_specs=(PartitionSpec(), PartitionSpec()),
+            check_rep=False,
+        ),
+        donate_argnums=(0,),
+    )
     print(f"Sharding across devices: {devices}")
 
     train_loader, val_loaders, norm_stats = prepare_dataset(
@@ -251,10 +264,10 @@ def main(_):
         for _ in range(accumulation_steps):
             train_batch, prompts = next(train_iterator)
             train_batch["task_vec_clip"] = text_embedder.encode(prompts)
-            microbatches.append(train_batch)
-        train_batch = jax.tree.map(lambda *xs: np.stack(xs), *microbatches)
+            microbatches.append(jax.device_put(train_batch, data_sharding))
+        train_batch = jax.tree.map(lambda *xs: jnp.stack(xs), *microbatches)
         sharded_train_batch = jax.device_put(train_batch, accumulation_sharding)
-        train_state, update_info = train_state.train_step(sharded_train_batch)
+        train_state, update_info = train_step(train_state, sharded_train_batch)
 
         metrics = {}
         if step % FLAGS.log_interval == 0 or step == FLAGS.train_steps:
