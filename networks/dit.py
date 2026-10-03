@@ -149,9 +149,11 @@ class DiffusionTransformer(nnx.Module):
         rngs: nnx.Rngs,
         mlp_ratio: float = 4.0,
         remat_policy: str | None = "nothing_saveable",
+        scan_unroll: bool = True,
     ):
         self.depth = depth
         self.remat_policy = remat_policy
+        self.scan_unroll = scan_unroll
         self.action_embedder = nnx.Linear(action_dim, hidden_size, rngs=rngs)
         pos_embed = get_1d_sincos_pos_embed(hidden_size, chunk_length)
         self.pos_embed = Constant(jnp.asarray(pos_embed, dtype=jnp.float32)[None, ...])
@@ -182,5 +184,5 @@ class DiffusionTransformer(nnx.Module):
             policy = getattr(jax.checkpoint_policies, self.remat_policy)
             scan_fn = jax.checkpoint(scan_fn, policy=policy, prevent_cse=False)
 
-        x_out, _ = jax.lax.scan(scan_fn, x_embed, state, length=self.depth)
+        x_out, _ = jax.lax.scan(scan_fn, x_embed, state, length=self.depth, unroll=self.scan_unroll)
         return self.final_layer(x_out, c, prefix_mask)

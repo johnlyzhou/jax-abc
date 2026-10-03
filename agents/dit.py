@@ -82,6 +82,7 @@ class DiTPolicy(nnx.Module):
             rngs=rngs,
             mlp_ratio=config.mlp_ratio,
             remat_policy=config.get("dit_remat_policy"),
+            scan_unroll=config.get("dit_scan_unroll", True),
         )
 
         self.networks = nnx.Dict(
@@ -332,6 +333,7 @@ def get_config():
             num_heads=24,
             mlp_ratio=4.0,
             dit_remat_policy="nothing_saveable",  # JAX checkpoint policy for scanned DiT blocks.
+            dit_scan_unroll=True,  # Avoid per-layer copies from the stacked-parameter scan.
             state_dim=14,
             action_dim=14,
             chunk_length=30,
