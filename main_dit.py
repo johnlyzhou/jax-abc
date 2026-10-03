@@ -159,7 +159,7 @@ def main(_):
     if FLAGS.save_interval is None:
         FLAGS.save_interval = FLAGS.train_steps
 
-    # Initialize agent and restore model params or full TrainState checkpoint.
+    # Initialize agent and restore pretrained model params or full TrainState checkpoint.
     agent = DiTPolicy(FLAGS.seed, config)
 
     norm_stats = None
@@ -179,6 +179,14 @@ def main(_):
         del dino_checkpoint
         print(f"Loaded pretrained DINO weights from {dino_path}.")
 
+    # Compute microbatch sizes and gradient accumulation steps.
+    devices = jax.devices()
+    microbatch_size = FLAGS.batch_size_per_device * len(devices)
+    accumulation_steps = FLAGS.batch_size // microbatch_size
+    global_batch_size = microbatch_size * accumulation_steps
+    print(f"Microbatch size {microbatch_size} accumulated over {accumulation_steps} steps = {global_batch_size}.")
+    assert global_batch_size == FLAGS.batch_size, f"Could not match requested batch size {FLAGS.batch_size}"
+
     # Initialize train state.
     tx = agent.configure_optimizers()
     train_state = GradAccTrainState.create(
@@ -194,21 +202,14 @@ def main(_):
         run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
         norm_stats = load_norm_stats(run_dir / "norm_stats.json")
 
-    # Compute microbatch sizes and gradient accumulation steps.
-    devices = jax.devices()
-    microbatch_size = FLAGS.batch_size_per_device * len(devices)
-    accumulation_steps = FLAGS.batch_size // microbatch_size
-    global_batch_size = microbatch_size * accumulation_steps
-    print(f"Microbatch size {microbatch_size} accumulated over {accumulation_steps} steps = {global_batch_size}.")
-    assert global_batch_size == FLAGS.batch_size, f"Could not match requested batch size {FLAGS.batch_size}"
-
     # Replicate model state and shard batches across visible devices.
     mesh = Mesh(devices, axis_names=("dp",))
     model_sharding = NamedSharding(mesh, PartitionSpec())
     data_sharding = NamedSharding(mesh, PartitionSpec("dp"))
     accumulation_sharding = NamedSharding(mesh, PartitionSpec(None, "dp"))
     train_state = jax.device_put(train_state, model_sharding)
-    # Run the scan over microbatches on each device, then psum at the end to sync gradients once per step.
+
+    # Explicitly define loss function and gradients *per-device*, then psum to sync gradients once per optimizer step.
     train_step = jax.jit(
         shard_map(
             lambda state, batch: state.train_step(batch),

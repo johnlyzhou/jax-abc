@@ -137,15 +137,14 @@ class TrainState(flax.struct.PyTreeNode):
 class GradAccTrainState(TrainState):
     """Apply one optimizer update over a leading microbatch axis, where arrays are expected to be of shape (K, B, ...).
 
-    When batches have unequal masked losses, include a non-negative scalar "grad_weight" to weight the gradients and
+    When batches may have unequal masked losses, include a non-negative scalar "grad_weight" to weight the gradients and
     losses before applying the optimizer (default is 1.0). Within a grad accumulation loop, trainable parameters are
     not updated but other mutable states (e.g., RNG counters) are updated.
 
-    To synchronize only after accumulation, set axis_name and call train_step inside shard_map(check_rep=False).
-    B then denotes the local device batch size. Weighted gradient sums and weights are reduced together before
-    normalization, clipping, and the optimizer. RNG keys are folded with the device index for independent draws;
-    base keys are restored and counters advance normally. Other mutable state must remain replicated (or implement
-    its own synchronization). With axis_name=None, the ordinary automatically sharded path is unchanged.
+    It may also be desirable to accumulate gradients locally per-device and only sum them once before
+    the optimizer step, especially if cross-device communication is slow (e.g., GPUs without NVLink). To do so,
+    set 'axis_name' and use JAX's shard_map inside JIT to enforce that losses and gradients are computed per-device
+    without synchronization until the psum in 'compute_update' is called.
     """
 
     axis_name: str | None = nonpytree_field(default=None, kw_only=True)
@@ -195,9 +194,12 @@ class GradAccTrainState(TrainState):
         (other_state, grads, loss, weight, info), _ = jax.lax.scan(
             accumulate_fn, carry, jax.tree.map(lambda x: x[1:], batch)
         )
+
+        # Explicit psum to accumulate gradients across devices.
         if self.axis_name is not None:
             grads, loss, weight = jax.lax.psum((grads, loss, weight), self.axis_name)
             info = jax.lax.pmean(info, self.axis_name)
+
         denominator = jnp.where(weight > 0, weight, 1.0)
         grads = jax.tree.map(lambda g: g / denominator, grads)
         loss = loss / denominator
