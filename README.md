@@ -15,12 +15,12 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 - **Forward/backward kernel support differs:** cuDNN forward accepted DINO's 201 tokens, but the installed JAX cuDNN backward path rejected the odd sequence length. Pad to 202, supply true sequence lengths to mask padding, and trim the output. Verified forward/backward execution, nonzero finite DINO gradients, and two-GPU training/validation. Forward-only parity checks would miss this failure.
 - **FP32 tensor dtype does not specify matmul precision:** on `288abcb`, the reduced-model policy comparison under default JAX GPU matmul precision produced 0.0691% relative vision-token error and failed the previous tolerance. Setting `JAX_DEFAULT_MATMUL_PRECISION=highest` restored approximately `1e-6` relative gradient agreement and at most `2.38e-7` absolute flow-loss error with the same weights and stochastic inputs. `main_dit.py` now sets `jax_default_matmul_precision="highest"` before initialization/JIT compilation. This requests full FP32 precision for FP32 dot products/convolutions, including their backward computations; explicitly BF16 DINO layers and cuDNN attention retain their dtypes. GELU, softmax, normalization, and elementwise optimizer arithmetic are not controlled by this setting. Standalone scripts that bypass the runner must select the same precision themselves.
 
-- **Zero gradients versus excluded parameters:** JAX produces zero gradient arrays for unused parameters included in differentiation; AdamW can still apply weight decay and allocate optimizer state. Torch optimizers skip parameters whose gradient is `None`. ABC retains a frozen, unused `img_proj` for checkpoint compatibility; we removed that layer entirely. A future Torch-to-Flax policy converter should ignore its weights. DINO remains trainable.
+- **Zero gradients versus excluded parameters:** JAX produces zero gradient arrays for unused parameters included in differentiation; AdamW can still apply weight decay and allocate optimizer state. Torch optimizers skip parameters whose gradient is `None`. ABC retains a frozen, unused `img_proj` for checkpoint compatibility; we removed that layer entirely. The Torch-to-Flax policy converter ignores its weights. DINO remains trainable.
 
 **Intentional differences**
 
 - **Distributed masked loss:** JAX divides total squared error by the global count of valid action elements. Torch DDP averages locally normalized losses across ranks. We retain global normalization because it makes the objective independent of batch partitioning; the two differ when ranks have unequal valid-element counts.
-- **Randomness and augmentation correlation:** equal seeds do not produce equal JAX/Torch random draws. Beyond different PRNGs, JAX shares DINO's random RoPE scaling across a global backbone call, whereas Torch samples per process. Camera batching can also change which images share an augmentation draw. Thus marginal distributions can match while cross-example correlations differ. Controlled numerical parity tests supply matched stochastic inputs.
+- **Randomness and augmentation correlation:** equal seeds do not produce equal JAX/Torch random draws. Training folds RNG keys with each device's index, so DINO's random RoPE scaling is shared within a device's backbone call, analogous to Torch's per-process draws. Camera batching can still change which images share an augmentation draw. Controlled numerical parity tests supply matched stochastic inputs.
 
 **Open**
 
@@ -49,23 +49,24 @@ Before reversion, validation of the experimental changes also passed the matched
 
 ## Gradient accumulation
 
-`--batch_size` is the global batch per optimizer update. Set `--per_device_batch_size`
-for the number of examples processed by each GPU in one microbatch; omitting it
-preserves one microbatch per update. The runner requires exact divisibility:
+`--batch_size` is the global batch per optimizer update. Set `--batch_size_per_device`
+for the number of examples processed by each GPU in one microbatch (default 64).
+The runner requires exact divisibility:
 
 ```text
-accumulation_steps = batch_size / (number_of_GPUs * per_device_batch_size)
+accumulation_steps = batch_size / (number_of_GPUs * batch_size_per_device)
 ```
 
-For example, `--batch_size=1024 --per_device_batch_size=32` on four GPUs performs
+For example, `--batch_size=1024 --batch_size_per_device=32` on four GPUs performs
 8 forward/backward microbatches per optimizer update. The loader supplies those
-microbatches individually; the runner stacks their inputs on a leading accumulation
-axis and shards the next axis across GPUs. Validation uses the microbatch size.
+microbatches individually; the runner transfers each microbatch to the GPUs and
+stacks them on device on a leading accumulation axis. This avoids copying the full
+global batch on the host. The next axis is sharded across GPUs. Validation uses the microbatch size.
 
 `GradAccTrainState` consumes an optional scalar, nonnegative `info["grad_weight"]`
 (default `1.0`). It accumulates weighted gradients in at least FP32, divides by
 the total weight, and calls the agent's configured optimizer once. DiT supplies
-the number of valid action coordinates, preserving the global masked-MSE objective
+the number of valid action timesteps, preserving the global masked-MSE objective
 when prefix lengths differ. The weight is auxiliary metadata, not differentiated.
 The reported loss uses the same weights; other loss metrics are averaged across
 microbatches. The reserved `grad_weight` field is consumed rather than logged.
@@ -78,9 +79,124 @@ when resuming. Accumulation keeps only one microbatch's activation graph live, b
 stores the full update's input arrays and an accumulated gradient; remeasure the
 per-device memory limit when enabling it.
 
+The runner uses `shard_map` to accumulate device-local gradients and synchronizes
+the gradient sums and valid counts after the accumulation loop. It then normalizes
+globally before clipping and AdamW. `check_rep=False` keeps differentiation local;
+the train state performs the required reductions explicitly. RNG keys are folded
+with the device index, while saved base keys and advancing counters allow checkpoint
+continuation. Other mutable state must remain replicated or synchronize itself.
+
+DiT and DINO blocks default to `nothing_saveable`, recomputing intermediate activations
+during backpropagation to reduce memory use. Their policies are configured separately
+through `--agent.dit_remat_policy` and `--agent.dino_remat_policy`.
+The frozen CPU CLIP text encoder has no backward pass and does not need rematerialization.
+Set `JAX_COMPILATION_CACHE_DIR` to a persistent directory when benchmarking or restarting runs.
+
 Run the small deterministic equivalence checks with:
 
 ```bash
 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=2 \
   python -m scripts.check_grad_acc
 ```
+
+On two available GPUs, `python -m scripts.check_grad_acc_dino` additionally compares
+BF16 DINO/cuDNN/remat gradients against explicitly accumulated per-device gradients.
+
+### Throughput measurements
+
+On four RTX PRO 6000 Blackwell GPUs connected over PCIe (2026-10-02), with global
+batch 4096, FP32 DiT at `highest` matmul precision, and BF16 DINO:
+
+| Configuration | Batch/GPU | GPU seconds/update |
+| --- | ---: | ---: |
+| Original accumulation, no remat | 32 | 26.14 |
+| DiT `nothing_saveable` | 64 | 18.93 |
+| Add delayed gradient synchronization | 64 | 14.00 |
+| Add DINO `nothing_saveable` | 64 | 11.83 |
+| Delayed sync, DiT `dots_with_no_batch_dims_saveable`, DINO `nothing_saveable` | 128 | 9.93 |
+
+These are medians of three timed updates after warmup, with inputs already on the
+GPUs; loading, validation, and checkpoint writes are excluded. Both backbones with
+`nothing_saveable` also fit 1024/GPU, taking 11.41 seconds/update. Larger batches were
+not automatically faster. The selective DiT policy above is a measured run override;
+`nothing_saveable` remains the default. The save-everything policy at 128/GPU hit an
+XLA buffer-assignment assertion and was excluded.
+
+Eight loader workers sustained approximately 786 examples/second with loader batch
+4096, versus approximately 412 examples/second consumed by the fastest GPU configuration.
+Pinned memory and the native prefetch factor of two were retained.
+
+A full sim smoke run with the 128/GPU selective-DiT configuration, device-side input
+stacking, and eight workers measured 10.4 seconds/update after startup, including
+loading and CLIP. Training, validation, and full TrainState/model checkpoint writes
+passed. This is approximately six days of training updates for 50k steps, before
+periodic validation/checkpoint overhead.
+
+## Importing a pretrained ABC DiT policy
+
+The [published ABC DiT-XL parent](https://github.com/amazon-far/abc#abc-dit-finetuning) is
+`abc_dit_xl_200k_model.pt` (200k steps, approximately 8.1 GB). The local download is
+`checkpoints/abc/abc_dit_xl_200k_model.pt`, with its published metadata beside it.
+Its SHA-256 was verified against that metadata:
+`79754ece8d333789a930d1a964ee0d4548f5975e2ba175ddce41d018c9f51ba7`.
+
+```bash
+JAX_PLATFORMS=cpu python -m scripts.convert_dit_checkpoint \
+    --input checkpoints/abc/abc_dit_xl_200k_model.pt \
+    --output checkpoints/abc_dit_xl_200k_nnx.pkl
+```
+
+The converter transposes linear/convolution weights, splits packed cross-attention
+QKV projections, and stacks the DINO and DiT blocks. It validates tensor coverage,
+shapes, finiteness, and image normalization. Only unused `img_proj` weights are
+ignored; the trained DINO backbone is imported from the policy checkpoint.
+The separate frozen CLIP text encoder continues to use its existing checkpoint.
+For other DINO-backed architectures, `--config path.json` supplies config overrides;
+attention head counts and camera order default to the released architecture because
+weights alone do not fully specify them. CLIP vision policies are not supported.
+
+The output contains `state` (parameters and constants), `model_config`,
+`sim_prompt_map`, source training configuration, license, and `source_step`.
+Normalization statistics are extracted to `norm_stats.json` beside the output,
+matching the regular JAX checkpoint directory layout. The converter refuses to
+overwrite different statistics already in that directory. Load the weights into
+a fresh policy; its JAX RNG streams remain freshly initialized:
+
+```python
+import pickle
+from ml_collections import ConfigDict
+from agents.dit import DiTPolicy
+from utils.train_state import restore_model_state
+
+with open("checkpoints/abc_dit_xl_200k_nnx.pkl", "rb") as f:
+    checkpoint = pickle.load(f)
+agent = DiTPolicy(0, ConfigDict(checkpoint["model_config"]))
+restore_model_state(agent, checkpoint["state"])
+```
+
+Fine-tune from this converted file or a regular `save_model` output with:
+
+```bash
+python main_dit.py \
+    --restore_model_path=checkpoints/abc_dit_xl_200k_nnx.pkl \
+    --cache_root=cache/testing --mixture_preset=sim_task \
+    --batch_size=256 --batch_size_per_device=32
+```
+
+`--restore_model_path` takes a checkpoint file and loads it before initializing a
+fresh optimizer at step 0. It skips the separate DINO initialization checkpoint.
+Normalization is loaded from the required `norm_stats.json` beside the model
+file. Match the agent architecture
+to the checkpoint; optimizer and flow settings remain configurable for fine-tuning.
+For inference on released tasks, use the checkpoint's `sim_prompt_map` prompts.
+
+`--restore_path` plus `--restore_epoch` continues to resume a full TrainState,
+including optimizer state and step count. The two restore modes are mutually
+exclusive. A model-parameter checkpoint does not resume a previous optimizer or
+data-stream position.
+
+Validation on this download: all 699 active Torch tensors round-tripped exactly.
+With FP32 DINO and highest JAX matmul precision, the full policy's velocity had
+`1.20e-6` relative error against Torch on six real camera images; the tested flow
+loss matched exactly, and prefix-conditioned velocity had `6.62e-7` relative error.
+The BF16 numerical differences described above still apply to default BF16 inference.
