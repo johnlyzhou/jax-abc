@@ -357,7 +357,7 @@ def get_config():
             adam_beta2=0.95,
             adam_epsilon=1e-8,
             max_grad_norm=10.0,
-            vision_lr_scale=1.0,
+            vision_lr_scale=0.1,
             # Action sampling for validation.
             num_diffusion_steps=10,
             # RTC-style prefix conditioning.
