@@ -4,6 +4,7 @@ import functools
 import glob
 import os
 import pickle
+import tempfile
 from typing import Any
 
 import flax
@@ -354,6 +355,24 @@ def restore_model_from_trainstate(model: nnx.Module, restore_path: str, restore_
     return restored_step
 
 
+def atomic_pickle_dump(value, path):
+    """Publish a checkpoint only after its complete replacement has been written."""
+    directory = os.path.dirname(os.fspath(path)) or "."
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=directory, prefix=".checkpoint_", suffix=".tmp", delete=False
+        ) as stream:
+            temporary_path = stream.name
+            pickle.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
 def save_trainstate(train_state: TrainState, save_dir, epoch: int):
     """Save the training state to a file."""
     model = nnx.merge(train_state.model_def, train_state.state)
@@ -368,8 +387,7 @@ def save_trainstate(train_state: TrainState, save_dir, epoch: int):
         save_dict["ema_params"] = flax.serialization.to_state_dict(train_state.ema_params)
 
     save_path = os.path.join(save_dir, f"checkpoint_{epoch}.pkl")
-    with open(save_path, "wb") as f:
-        pickle.dump(save_dict, f)
+    atomic_pickle_dump(save_dict, save_path)
 
     print(f"Saved to {save_path}")
 
