@@ -62,8 +62,7 @@ class TrainingLoggers:
 def setup_training_logging(training_flags):
     """Configure logging and update flags with the selected experiment directory.
 
-    Full restores reuse the saved run by default; model-only restores and an
-    explicit resume opt-out create a new experiment. Test runs have no log sinks.
+    Restoring a full TrainState checkpoint resumes the saved run by default, and continues writing to the same logs.
     """
     restore_directory = None
     if training_flags.restore_path is not None:
@@ -76,8 +75,11 @@ def setup_training_logging(training_flags):
     if resume:
         run_directory = restore_directory
     else:
-        run_directory = Path(training_flags.save_dir) / training_flags.project / training_flags.run_group / get_exp_name(
-            training_flags.seed
+        run_directory = (
+            Path(training_flags.save_dir)
+            / training_flags.project
+            / training_flags.run_group
+            / get_exp_name(training_flags.seed)
         )
     training_flags.save_dir = str(run_directory)
     run = setup_wandb(
@@ -90,7 +92,8 @@ def setup_training_logging(training_flags):
     )
     training_flags.project = run.project
     training_flags.run_group = run.group or training_flags.run_group
-    # Preserve the initial invocation and save the latest restart separately.
+
+    # Save the flags for the restart separately from the original (in case they differ).
     with (run_directory / ("resume_flags.json" if resume else "flags.json")).open("w") as stream:
         json.dump(get_flag_dict(), stream)
     return TrainingLoggers(
