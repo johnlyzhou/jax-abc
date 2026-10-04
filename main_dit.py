@@ -1,15 +1,12 @@
-import glob
 import json
 import os
 import pickle
-import time
 from pathlib import Path
 
 import jax
 import ml_collections
 import torch
 import tqdm
-import wandb
 from abc_minimal.config import TrainConfig as ABCTrainConfig
 from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
@@ -22,7 +19,7 @@ from ml_collections import config_flags
 from agents.dit import DiTPolicy
 from datasets.abc_utils import make_dataloaders
 from networks.clip import CLIPTextEmbedder
-from utils.loggers import CsvLogger, get_exp_name, get_flag_dict, setup_wandb
+from utils.loggers import setup_training_logging
 from utils.train_state import (
     GradAccTrainState,
     restore_model_state,
@@ -42,6 +39,7 @@ flags.DEFINE_integer("seed", 0, "Random seed.")
 flags.DEFINE_string("save_dir", "exp/", "Save directory.")
 flags.DEFINE_string("restore_path", None, "Full TrainState checkpoint directory path.")
 flags.DEFINE_integer("restore_epoch", None, "Epoch of TrainState checkpoint to restore.")
+flags.DEFINE_bool("resume_wandb", True, "Reuse the W&B run and experiment directory on a full checkpoint restore.")
 flags.DEFINE_string("restore_model_path", None, "Model-only checkpoint file path.")
 
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
@@ -140,18 +138,7 @@ def main(_):
     if FLAGS.restore_path is not None and FLAGS.restore_model_path is not None:
         raise ValueError("Use either --restore_path to resume or --restore_model_path to fine-tune, not both.")
 
-    # Set up loggers.
-    if not FLAGS.test:
-        exp_name = get_exp_name(FLAGS.seed)
-        setup_wandb(
-            project=FLAGS.project, group=FLAGS.run_group, name=exp_name, mode=os.environ.get("WANDB_MODE", "online")
-        )
-
-        FLAGS.save_dir = os.path.join(FLAGS.save_dir, wandb.run.project, FLAGS.run_group, exp_name)
-        os.makedirs(FLAGS.save_dir, exist_ok=True)
-        flag_dict = get_flag_dict()
-        with open(os.path.join(FLAGS.save_dir, "flags.json"), "w") as f:
-            json.dump(flag_dict, f)
+    logging = setup_training_logging(FLAGS)
 
     if FLAGS.checkpoint_interval is None:
         FLAGS.checkpoint_interval = FLAGS.train_steps
@@ -198,9 +185,7 @@ def main(_):
     if FLAGS.restore_path is not None:
         train_state = restore_trainstate(train_state, FLAGS.restore_path, FLAGS.restore_epoch)
         train_state.update(agent)
-        restore_dir = Path(glob.glob(FLAGS.restore_path)[0])
-        run_dir = restore_dir.parent if restore_dir.name == "latest" else restore_dir
-        norm_stats = load_norm_stats(run_dir / "norm_stats.json")
+        norm_stats = load_norm_stats(logging.restore_directory / "norm_stats.json")
 
     # Replicate model state and shard batches across visible devices.
     mesh = Mesh(devices, axis_names=("dp",))
@@ -246,12 +231,8 @@ def main(_):
     text_embedder = CLIPTextEmbedder(FLAGS.clip_ckpt, FLAGS.clip_bpe_path)
 
     # Train and validation loop.
-    train_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "train.csv"))
-    val_logger = None if FLAGS.test else CsvLogger(os.path.join(FLAGS.save_dir, "validation.csv"))
-    first_time = time.time()
-    last_time = time.time()
     start_step = int(jax.device_get(train_state.step))
-    last_log_step = start_step
+    logging.start(start_step)
     train_iterator = iter(train_loader)
 
     for step in tqdm.tqdm(
@@ -274,26 +255,17 @@ def main(_):
         if step % FLAGS.log_interval == 0 or step == FLAGS.train_steps:
             # Synchronize metrics before measuring elapsed time, since JAX dispatch is asynchronous.
             train_metrics = {f"training/{key}": float(value) for key, value in jax.device_get(update_info).items()}
-            now = time.time()
-            train_metrics["time/epoch_time"] = (now - last_time) / (step - last_log_step)
-            train_metrics["time/total_time"] = now - first_time
-            last_time = now
-            last_log_step = step
+            train_metrics.update(logging.time_metrics(step))
 
             tqdm.tqdm.write(f"step {step}: " + " | ".join(f"{key}={value:.4g}" for key, value in train_metrics.items()))
-            if train_logger is not None:
-                metrics.update(train_metrics)
-                train_logger.log(train_metrics, step=step)
+            metrics.update(train_metrics)
 
         if FLAGS.validation_interval > 0 and (step % FLAGS.validation_interval == 0 or step == FLAGS.train_steps):
             val_metrics = validate(train_state, val_loaders, text_embedder, data_sharding)
             tqdm.tqdm.write(f"step {step}: " + " | ".join(f"{key}={value:.4g}" for key, value in val_metrics.items()))
-            if val_logger is not None:
-                metrics.update(val_metrics)
-                val_logger.log(val_metrics, step=step)
+            metrics.update(val_metrics)
 
-        if not FLAGS.test and metrics:
-            wandb.log(metrics, step=step)
+        logging.log(metrics, step=step)
 
         # Save rolling and periodic checkpoints and model exports.
         if not FLAGS.test and (step % FLAGS.latest_checkpoint_interval == 0 or step == FLAGS.train_steps):
@@ -306,10 +278,7 @@ def main(_):
             train_state.update(agent)
             save_model(agent, FLAGS.save_dir, step)
 
-    if train_logger is not None:
-        train_logger.close()
-        val_logger.close()
-        wandb.finish()
+    logging.close()
 
 
 if __name__ == "__main__":

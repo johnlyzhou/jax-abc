@@ -2,6 +2,38 @@
 
 JAX/Flax NNX implementation of ABC-DiT, with pretrained DINO vision and CLIP text conditioning.
 
+## Resuming training and logging
+
+A full TrainState restore with `--restore_path` and `--restore_epoch` resumes its
+W&B identity by default (`--resume_wandb=True`). The run's entity, project, ID,
+group, and display name are saved atomically in `run_metadata.json` beside
+`flags.json`. Metadata is found above nested checkpoint directories such as
+`latest/`. Restarts reuse that experiment directory, append its CSV files, and
+keep W&B SDK files under its `wandb/` directory. Original flags are preserved;
+the latest restart's flags are recorded in `resume_flags.json`.
+
+The W&B initialization uses `id=<saved ID>, resume="must"`, which fails if the
+run cannot be resumed rather than silently creating a new dashboard. Older runs
+without metadata are recovered by a unique project/group/display-name match,
+then the identity is cached locally. Set `WANDB_ENTITY` when recovering a legacy
+run whose team differs from the account's default entity. The currently active
+sim and naboo real runs have already had their exact identities recorded, and
+their launch scripts point to their current rolling checkpoints.
+
+A checkpoint may trail uploaded history. Replayed updates still train, but W&B
+logging waits until the optimizer step reaches the server's next accepted step;
+CSV logging skips already recorded steps. Previously uploaded history is not
+rewritten. Accumulated training time continues from the CSV log. W&B's
+[rewind feature](https://docs.wandb.ai/models/runs/rewind) is in private preview,
+so it is not used automatically.
+
+Use `--noresume_wandb` to deliberately restore training state into a new W&B run
+and experiment directory. Model-only fine-tuning with `--restore_model_path`
+always starts a new run. Strict W&B resume requires online mode; use
+`--noresume_wandb` when restarting into offline logging. Existing W&B fragments
+are separate historical runs; this change keeps future restarts on the current
+run's ID.
+
 ## Torch parity changelog
 
 ### 2026-10-01
