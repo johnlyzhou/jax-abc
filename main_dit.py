@@ -7,6 +7,7 @@ import jax
 import ml_collections
 import torch
 import tqdm
+from abc_minimal.config import MixtureComponent
 from abc_minimal.config import TrainConfig as ABCTrainConfig
 from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
@@ -59,7 +60,7 @@ flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
-flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task"], "ABC dataset mixture.")
+flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task", "real"], "ABC dataset mixture.")
 flags.DEFINE_float("mask_state_ratio", 0.1, "Probability of masking proprioceptive state during training.")
 
 config_flags.DEFINE_config_file("agent", "agents/dit.py", lock_config=False)
@@ -88,9 +89,12 @@ def prepare_dataset(
         train_steps=train_steps,
         seed=seed,
         num_workers=num_workers,
-        mixture_preset=mixture_preset,
+        mixture_preset="tshirt" if mixture_preset == "real" else mixture_preset,
         val_batches=val_batches,
     )
+    if mixture_preset == "real":
+        # Prompts come from each episode's metadata; sample uniformly over usable frames.
+        data_config.mixture = [MixtureComponent("train_real", "val_real", 1.0, "")]
 
     # The native loader only needs these architecture fields from its model config.
     for name in ("state_dim", "action_dim", "chunk_length", "camera_keys", "vision_backbone"):
