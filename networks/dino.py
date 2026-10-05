@@ -255,7 +255,7 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         num_heads: int,
         rngs: nnx.Rngs,
         cond_embed_dim: int,
-        num_readout_tokens: int = 4,
+        num_readout_tokens: int = 12,
         remat_policy: str | None = None,
     ):
         super().__init__(embed_dim, depth, num_heads, rngs, remat_policy=remat_policy)
@@ -342,7 +342,7 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
         rngs: nnx.Rngs,
         *,
         conditioning_embed_dim: int,
-        num_readout_tokens: int = 4,
+        num_readout_tokens: int = 12,
         remat_policy: str | None = None,
     ):
         self.dinov3_model = ConditionalDinoVisionTransformer(
