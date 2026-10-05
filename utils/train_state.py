@@ -14,21 +14,12 @@ from flax import nnx
 from jax import numpy as jnp
 from overrides import override
 
+# Keep the old names available for checkpoints pickled before these types moved.
+from utils.nnx_utils import Constant as Constant
+from utils.nnx_utils import FrozenState as FrozenState
 from utils.nnx_utils import count_params, nonpytree_field
 
 default_filter = nnx.filterlib.All(nnx.Param, lambda path, _: path[0] == "networks")
-
-
-class Constant(nnx.Variable):
-    """Variable type to store constants."""
-
-    pass
-
-
-class FrozenState(nnx.Variable):
-    """Variable type to safely store non-trainable reference weights."""
-
-    pass
 
 
 class TrainState(flax.struct.PyTreeNode):

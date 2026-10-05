@@ -12,7 +12,7 @@ from flax import nnx
 
 from agents.dit import DiTPolicy, get_config
 from scripts.convert_dino_checkpoint import convert_dino_state_dict
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 
 def model_state_dict(checkpoint: Mapping) -> dict:

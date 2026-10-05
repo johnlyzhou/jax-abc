@@ -7,7 +7,7 @@ from flax import nnx
 
 from networks.activations import GELU
 from networks.embeddings import get_1d_sincos_pos_embed
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
 

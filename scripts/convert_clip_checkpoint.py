@@ -10,7 +10,7 @@ import torch
 from flax import nnx
 
 from networks.clip import CLIPTextTower
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 
 def clip_text_config(state_dict: Mapping) -> dict:

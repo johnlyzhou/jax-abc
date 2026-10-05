@@ -16,6 +16,18 @@ R = TypeVar("R")
 nonpytree_field = partial(flax.struct.field, pytree_node=False)
 
 
+class Constant(nnx.Variable):
+    """Variable type to store constants."""
+
+    pass
+
+
+class FrozenState(nnx.Variable):
+    """Variable type to safely store non-trainable reference weights."""
+
+    pass
+
+
 def count_params(state: nnx.State):
     return sum(math.prod(x.shape) if hasattr(x, "shape") else 1 for x in jax.tree_util.tree_leaves(state))
 

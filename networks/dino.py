@@ -7,7 +7,7 @@ import jax.numpy as jnp
 from flax import nnx
 
 from networks.activations import GELU
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 kernel_init = nnx.initializers.truncated_normal(stddev=0.02, lower=-100.0, upper=100.0)
 bias_init = nnx.initializers.zeros
