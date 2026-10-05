@@ -341,7 +341,7 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
         num_heads: int,
         rngs: nnx.Rngs,
         *,
-        conditioning_embed_dim: int,
+        cond_embed_dim: int,
         num_readout_tokens: int = 12,
         remat_policy: str | None = None,
     ):
@@ -350,7 +350,7 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
             depth=depth,
             num_heads=num_heads,
             rngs=rngs,
-            cond_embed_dim=conditioning_embed_dim,
+            cond_embed_dim=cond_embed_dim,
             num_readout_tokens=num_readout_tokens,
             remat_policy=remat_policy,
         )

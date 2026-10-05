@@ -111,6 +111,8 @@ def prepare_dataset(
     # The native loader only needs these architecture fields from its model config.
     for name in ("state_dim", "action_dim", "chunk_length", "camera_keys", "vision_backbone"):
         setattr(data_config.model, name, getattr(config, name))
+    if config.vision_backbone == "conditional_dinov3":
+        data_config.model.vision_backbone = "dinov3"  # Same image preprocessing as plain DINO.
     data_config.flow.mask_state_ratio = mask_state_ratio
     torch.manual_seed(seed)
     return make_dataloaders(data_config, norm_stats=norm_stats, resume_step=resume_step)
