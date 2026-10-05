@@ -32,6 +32,7 @@ from agents.dit import DiTPolicy
 from datasets.abc_utils import make_dataloaders
 from networks.clip import CLIPTextEmbedder
 from utils.loggers import setup_training_logging
+from utils.nnx_utils import load_pretrained_params
 from utils.train_state import (
     GradAccTrainState,
     restore_model_state,
@@ -177,7 +178,11 @@ def main(_):
         dino_path = Path(FLAGS.dino_ckpt).expanduser()
         with dino_path.open("rb") as checkpoint_file:
             dino_checkpoint = pickle.load(checkpoint_file)
-        restore_model_state(agent.networks["img_backbone"].dinov3_model, dino_checkpoint["state"])
+        load_pretrained_params(
+            agent.networks["img_backbone"].dinov3_model,
+            dino_checkpoint["state"],
+            missing_regex=r"conditioning_proj/.*|readout_tokens",
+        )
         del dino_checkpoint
         print(f"Loaded pretrained DINO weights from {dino_path}.")
 
