@@ -1,12 +1,9 @@
-# ruff: noqa: E402 -- Worker environment must be set before importing numerical libraries.
-
 import json
 import os
 import pickle
 from pathlib import Path
 
-# Spawned loader workers inherit these at process startup, limiting glibc
-# allocation retention and CPU thread oversubscription. Honor launcher overrides.
+# Limit threads and memory per worker: glibc holds memory even when the dataloader workers free it, leading to OOMs.
 for variable, default in {
     "MALLOC_ARENA_MAX": "2",
     "MALLOC_MMAP_THRESHOLD_": "131072",
