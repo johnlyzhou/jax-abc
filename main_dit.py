@@ -1,7 +1,21 @@
+# ruff: noqa: E402 -- Worker environment must be set before importing numerical libraries.
+
 import json
 import os
 import pickle
 from pathlib import Path
+
+# Spawned loader workers inherit these at process startup, limiting glibc
+# allocation retention and CPU thread oversubscription. Honor launcher overrides.
+for variable, default in {
+    "MALLOC_ARENA_MAX": "2",
+    "MALLOC_MMAP_THRESHOLD_": "131072",
+    "MALLOC_TRIM_THRESHOLD_": "131072",
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "OPENBLAS_NUM_THREADS": "4",
+}.items():
+    os.environ.setdefault(variable, default)
 
 import jax
 import ml_collections
@@ -44,10 +58,10 @@ flags.DEFINE_bool("resume_wandb", True, "Reuse the W&B run and experiment direct
 flags.DEFINE_string("restore_model_path", None, "Model-only checkpoint file path.")
 
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
-flags.DEFINE_integer("log_interval", 100, "Logging interval.")
-flags.DEFINE_integer("validation_interval", 1000, "Validation loss interval; zero disables validation.")
-flags.DEFINE_integer("latest_checkpoint_interval", 100000, "Rolling recovery-checkpoint interval.")
-flags.DEFINE_integer("checkpoint_interval", 20000, "Periodic TrainState checkpoint interval.")
+flags.DEFINE_integer("log_interval", 10, "Logging interval.")
+flags.DEFINE_integer("validation_interval", 500, "Validation loss interval.")
+flags.DEFINE_integer("latest_checkpoint_interval", 50, "Rolling recovery-checkpoint interval.")
+flags.DEFINE_integer("checkpoint_interval", 5000, "Periodic TrainState checkpoint interval.")
 flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
 
 flags.DEFINE_string("dino_ckpt", "checkpoints/dinov3_vitb16_nnx.pkl", "Converted DINO checkpoint")
@@ -55,7 +69,7 @@ flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Conver
 flags.DEFINE_string("clip_bpe_path", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP BPE vocabulary path.")
 
 flags.DEFINE_integer("batch_size", 4096, "Global batch size per optimizer update, including accumulation.")
-flags.DEFINE_integer("batch_size_per_device", 64, "Microbatch size per GPU.")
+flags.DEFINE_integer("batch_size_per_device", 128, "Microbatch size per GPU.")
 flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 
