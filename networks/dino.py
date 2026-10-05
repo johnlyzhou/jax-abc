@@ -134,7 +134,7 @@ class DinoAttention(nnx.Module):
         patches = cos * patches + sin * rope_rotate_half(patches)
         return jnp.concatenate([prefix, patches.astype(input_dtype)], axis=1)
 
-    def __call__(self, x, rope: Tuple[jax.Array, jax.Array] | None = None):
+    def __call__(self, x, rope: Tuple[jax.Array, jax.Array] | None = None, mask: jax.Array | None = None):
         q, k, v = einops.rearrange(self.qkv(x), "b n (qkv nh hd) -> qkv b n nh hd", nh=self.num_heads, qkv=3)
 
         if rope is not None:
@@ -147,16 +147,19 @@ class DinoAttention(nnx.Module):
             length = q.shape[1]
             padding = ((0, 0), (0, length % 2), (0, 0), (0, 0))
             lengths = jnp.full((q.shape[0],), length, dtype=jnp.int32)
+            if mask is not None:
+                mask = jnp.pad(mask, ((0, 0), (0, 0), (0, length % 2), (0, length % 2)))
             out = jax.nn.dot_product_attention(
                 jnp.pad(q, padding),
                 jnp.pad(k, padding),
                 jnp.pad(v, padding),
+                mask=mask,
                 query_seq_lengths=lengths,
                 key_value_seq_lengths=lengths,
                 implementation="cudnn",
             )[:, :length]
         else:
-            out = jax.nn.dot_product_attention(q, k, v, implementation="xla")
+            out = jax.nn.dot_product_attention(q, k, v, mask=mask, implementation="xla")
         return self.proj(einops.rearrange(out, "b n nh hd -> b n (nh hd)"))
 
 
@@ -169,8 +172,8 @@ class DinoBlock(nnx.Module):
         self.mlp = DinoMLP(dim, int(dim * ffn_ratio), rngs=rngs)
         self.ls2 = LayerScale(dim)
 
-    def __call__(self, x, rope: Tuple[jax.Array, jax.Array] | None = None):
-        x = x + self.ls1(self.attn(self.norm1(x), rope=rope))
+    def __call__(self, x, rope: Tuple[jax.Array, jax.Array] | None = None, mask: jax.Array | None = None):
+        x = x + self.ls1(self.attn(self.norm1(x), rope=rope, mask=mask))
         x = x + self.ls2(self.mlp(self.norm2(x)))
         return x
 
@@ -221,13 +224,13 @@ class DinoVisionTransformer(nnx.Module):
         )
         return x, self.rope_embed(H, W)
 
-    def forward_blocks(self, x, rope):
+    def forward_blocks(self, x, rope, mask=None):
         """Scan over stacked Transformer blocks and perform final normalization."""
         graphdef, state = nnx.split(self.blocks)
 
         def scan_fn(x, block_state):
             block = nnx.merge(graphdef, block_state)
-            return block(x, rope), None
+            return block(x, rope, mask=mask), None
 
         if self.remat_policy is not None:
             policy = getattr(jax.checkpoint_policies, self.remat_policy)
@@ -240,6 +243,61 @@ class DinoVisionTransformer(nnx.Module):
         x, rope = self._embed_image_tokens(images)
         x = self.forward_blocks(x, rope)
         return jnp.concatenate([x[:, :1], x[:, 1 + self.N_STORAGE_TOKENS :]], axis=1)
+
+
+class ConditionalDinoVisionTransformer(DinoVisionTransformer):
+    """DINO with one-way conditioning and readout tokens."""
+
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        rngs: nnx.Rngs,
+        cond_embed_dim: int,
+        num_readout_tokens: int = 4,
+        remat_policy: str | None = None,
+    ):
+        super().__init__(embed_dim, depth, num_heads, rngs, remat_policy=remat_policy)
+        self.num_readout_tokens = num_readout_tokens
+        self.cond_embed_dim = cond_embed_dim
+        self.cond_proj = Linear(cond_embed_dim, embed_dim, rngs=rngs)
+        token_init = nnx.initializers.normal(stddev=0.02)
+        self.readout_tokens = nnx.Param(token_init(rngs.params(), (1, self.num_readout_tokens, embed_dim)))
+
+    def encode_tokens(self, images, cond_tokens):
+        """Return normalized [CLS, readouts, patches] for conditioning inputs [B, D] or [B, T, D].
+
+        Token order is [CLS, storage, conditioning, readout tokens, patches]. Conditioning and readout tokens
+        attend to all other tokens and evolve jointly, whereas image tokens attend only to other image tokens.
+        """
+
+        if cond_tokens.ndim == 2:
+            cond_tokens = cond_tokens[:, None, :]
+
+        visual, rope = self._embed_image_tokens(images)
+        cond_start = 1 + self.N_STORAGE_TOKENS
+        readout_start = cond_start + cond_tokens.shape[1]
+        patch_start = readout_start + self.num_readout_tokens
+        x = jnp.concatenate(
+            [
+                visual[:, :cond_start],
+                self.cond_proj(cond_tokens),
+                einops.repeat(self.readout_tokens.value, "1 n d -> b n d", b=images.shape[0]),
+                visual[:, cond_start:],
+            ],
+            axis=1,
+        )
+        positions = jnp.arange(x.shape[1])
+        is_cond = (positions >= cond_start) & (positions < patch_start)
+        mask = (is_cond[:, None] | ~is_cond[None, :])[None, None, :, :]  # Only conditioning can attend to itself.
+        x = self.forward_blocks(x, rope, mask=mask)
+        # Drop storage and conditioning tokens.
+        return jnp.concatenate([x[:, :1], x[:, readout_start:]], axis=1)
+
+    def encode_readout_tokens(self, images, conditioning_tokens):
+        """Return normalized readout features for the supplied conditioning tokens."""
+        return self.encode_tokens(images, conditioning_tokens)[:, 1 : 1 + self.num_readout_tokens]
 
 
 class DinoVisionBackbone(nnx.Module):
@@ -270,4 +328,35 @@ class DinoVisionBackbone(nnx.Module):
     def __call__(self, images):
         """Return CLS + patch features, optionally computed in bf16."""
         tokens = self.dinov3_model.encode_image_tokens(images)
+        return tokens.astype(jnp.float32) if self.bfloat16 else tokens
+
+
+class ConditionalDinoVisionBackbone(DinoVisionBackbone):
+    """Readout-only bottleneck returning [B, num_readout_tokens, embed_dim] features."""
+
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        rngs: nnx.Rngs,
+        *,
+        conditioning_embed_dim: int,
+        num_readout_tokens: int = 4,
+        remat_policy: str | None = None,
+    ):
+        self.dinov3_model = ConditionalDinoVisionTransformer(
+            embed_dim=embed_dim,
+            depth=depth,
+            num_heads=num_heads,
+            rngs=rngs,
+            cond_embed_dim=conditioning_embed_dim,
+            num_readout_tokens=num_readout_tokens,
+            remat_policy=remat_policy,
+        )
+        self.bfloat16 = False
+
+    def __call__(self, images, conditioning_tokens):
+        """Return readout features for images and conditioning inputs [B, D] or [B, T, D]."""
+        tokens = self.dinov3_model.encode_readout_tokens(images, conditioning_tokens)
         return tokens.astype(jnp.float32) if self.bfloat16 else tokens
