@@ -178,7 +178,14 @@ class DinoBlock(nnx.Module):
 class DinoVisionTransformer(nnx.Module):
     N_STORAGE_TOKENS = 4
 
-    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs, remat_policy: str | None = None):
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        rngs: nnx.Rngs,
+        remat_policy: str | None = None,
+    ):
         self.depth = depth
         self.remat_policy = remat_policy
         token_init = nnx.initializers.normal(stddev=0.02)
@@ -200,21 +207,22 @@ class DinoVisionTransformer(nnx.Module):
         self.blocks = create_stacked_blocks(rngs)
         self.norm = LayerNorm(embed_dim, rngs=rngs)
 
-    def encode_image_tokens(self, images):
-        """Returns CLS + patch tokens of shape (B, 1 + H_patch * W_patch, embed_dim), dropping storage tokens."""
-        x, H, W = self.patch_embed(images)
-        B = x.shape[0]
+    def _embed_image_tokens(self, images):
+        """Assemble the original DINO sequence and patch RoPE."""
+        patches, H, W = self.patch_embed(images)
+        B = patches.shape[0]
         x = jnp.concatenate(
             [
                 einops.repeat(self.cls_token.value, "1 1 d -> b 1 d", b=B),
                 einops.repeat(self.storage_tokens.value, "1 n d -> b n d", b=B),
-                x,
+                patches,
             ],
             axis=1,
         )
-        rope = self.rope_embed(H, W)
+        return x, self.rope_embed(H, W)
 
-        # Scan over stacked Transformer blocks.
+    def forward_blocks(self, x, rope):
+        """Scan over stacked Transformer blocks and perform final normalization."""
         graphdef, state = nnx.split(self.blocks)
 
         def scan_fn(x, block_state):
@@ -225,18 +233,26 @@ class DinoVisionTransformer(nnx.Module):
             policy = getattr(jax.checkpoint_policies, self.remat_policy)
             scan_fn = jax.checkpoint(scan_fn, policy=policy, prevent_cse=False)
         x, _ = jax.lax.scan(scan_fn, x, state, length=self.depth)
-        x = self.norm(x)
+        return self.norm(x)
 
-        # Slice out storage tokens.
-        cls_out = x[:, :1]
-        patches = x[:, 1 + self.N_STORAGE_TOKENS :]
-        return jnp.concatenate([cls_out, patches], axis=1)
+    def encode_image_tokens(self, images):
+        """Return normalized CLS + patch features, dropping storage tokens."""
+        x, rope = self._embed_image_tokens(images)
+        x = self.forward_blocks(x, rope)
+        return jnp.concatenate([x[:, :1], x[:, 1 + self.N_STORAGE_TOKENS :]], axis=1)
 
 
 class DinoVisionBackbone(nnx.Module):
     """Wrapper around DinoVisionTransformer with an optional bf16-cast forward path."""
 
-    def __init__(self, embed_dim: int, depth: int, num_heads: int, rngs: nnx.Rngs, remat_policy: str | None = None):
+    def __init__(
+        self,
+        embed_dim: int,
+        depth: int,
+        num_heads: int,
+        rngs: nnx.Rngs,
+        remat_policy: str | None = None,
+    ):
         self.dinov3_model = DinoVisionTransformer(
             embed_dim=embed_dim,
             depth=depth,
@@ -252,6 +268,6 @@ class DinoVisionBackbone(nnx.Module):
         self.dinov3_model.set_attributes(nnx.Any(nnx.Linear, nnx.Conv, LinearKMaskedBias), dtype=dtype)
 
     def __call__(self, images):
-        """Optionally perform image token encoding in bf16."""
+        """Return CLS + patch features, optionally computed in bf16."""
         tokens = self.dinov3_model.encode_image_tokens(images)
         return tokens.astype(jnp.float32) if self.bfloat16 else tokens
