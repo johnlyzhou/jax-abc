@@ -7,7 +7,7 @@ from flax import nnx
 
 from networks.activations import GELU
 from networks.embeddings import get_1d_sincos_pos_embed
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
 
@@ -172,6 +172,19 @@ class DiffusionTransformer(nnx.Module):
         self.final_layer = FinalLayer(hidden_size, action_dim, rngs=rngs)
 
     def __call__(self, x, c, vision_tokens, prefix_mask=None):
+        """Predict action velocities from noisy actions and conditioning, where T is the action chunk length.
+
+        Args:
+            x: Noisy actions of shape (B, T, action_dim), with T <= chunk_length.
+            c: Conditioning of shape (B, H), (B, T, H) for per-position conditioning, or (B, 2, H) when 'prefix_mask'
+                is passed in, where index 0 corresponds to prefix positions and 1 to standard positions.
+            vision_tokens: Projected visual features of shape (B, V, H), where V is the number of visual tokens.
+            prefix_mask: Optional boolean array of shape (B, T), selecting between c[:, 0] and c[:, 1]. Note that this
+                selects conditioning and is *not* an attention mask.
+
+        Returns:
+            Predicted action velocities of shape (B, T, action_dim).
+        """
         x_embed = self.action_embedder(x) + self.pos_embed.value[:, : x.shape[1]]
 
         graphdef, state = nnx.split(self.blocks)

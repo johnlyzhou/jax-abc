@@ -32,6 +32,7 @@ from agents.dit import DiTPolicy
 from datasets.abc_utils import make_dataloaders
 from networks.clip import CLIPTextEmbedder
 from utils.loggers import setup_training_logging
+from utils.nnx_utils import load_pretrained_params
 from utils.train_state import (
     GradAccTrainState,
     restore_model_state,
@@ -110,6 +111,8 @@ def prepare_dataset(
     # The native loader only needs these architecture fields from its model config.
     for name in ("state_dim", "action_dim", "chunk_length", "camera_keys", "vision_backbone"):
         setattr(data_config.model, name, getattr(config, name))
+    if config.vision_backbone == "conditional_dinov3":
+        data_config.model.vision_backbone = "dinov3"  # Same image preprocessing as plain DINO.
     data_config.flow.mask_state_ratio = mask_state_ratio
     torch.manual_seed(seed)
     return make_dataloaders(data_config, norm_stats=norm_stats, resume_step=resume_step)
@@ -177,7 +180,11 @@ def main(_):
         dino_path = Path(FLAGS.dino_ckpt).expanduser()
         with dino_path.open("rb") as checkpoint_file:
             dino_checkpoint = pickle.load(checkpoint_file)
-        restore_model_state(agent.networks["img_backbone"].dinov3_model, dino_checkpoint["state"])
+        load_pretrained_params(
+            agent.networks["img_backbone"].dinov3_model,
+            dino_checkpoint["state"],
+            missing_regex=r"cond_proj/.*|readout_tokens",
+        )
         del dino_checkpoint
         print(f"Loaded pretrained DINO weights from {dino_path}.")
 

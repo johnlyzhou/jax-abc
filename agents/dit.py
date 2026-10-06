@@ -5,7 +5,7 @@ import optax
 from flax import nnx
 from jax import numpy as jnp
 
-from networks.dino import DinoVisionBackbone
+from networks.dino import ConditionalDinoVisionBackbone, DinoVisionBackbone
 from networks.dit import AttentionPoolBlock, DiffusionTransformer
 from networks.embeddings import TimestepEmbedder
 from utils.math import masked_mse
@@ -36,39 +36,28 @@ class DiTPolicy(nnx.Module):
         )
 
         # Image processing.
+        self.use_readouts = config.vision_backbone == "conditional_dinov3"
         if config.vision_backbone == "clip":
             raise NotImplementedError
         else:
-            img_backbone_def = DinoVisionBackbone(
-                embed_dim=config.vit_embed_dim,
-                depth=config.vit_depth,
-                num_heads=config.vit_num_heads,
-                rngs=rngs,
-                remat_policy=config.get("dino_remat_policy"),
-            )
-            if config.dino_dtype not in ("bf16", "fp32"):
-                raise ValueError(f"Unsupported DINO computation dtype: {config.dino_dtype!r}")
-            img_backbone_def.set_bfloat16(config.dino_dtype == "bf16")
+            backbone_cls = ConditionalDinoVisionBackbone if self.use_readouts else DinoVisionBackbone
 
-        attn_pool_queries_def = nnx.Dict(
-            {
-                camera: nnx.Param(
-                    0.02 * jax.random.normal(rngs.params(), (1, config.vision_pool_num_queries, config.vit_embed_dim))
-                )
-                for camera in self.camera_keys
-            }
+        backbone_kwargs = {}
+        if self.use_readouts:
+            backbone_kwargs = dict(
+                cond_embed_dim=config.task_embed_dim,
+                num_readout_tokens=config.dino_num_readout_tokens,
+            )
+        img_backbone_def = backbone_cls(
+            embed_dim=config.vit_embed_dim,
+            depth=config.vit_depth,
+            num_heads=config.vit_num_heads,
+            rngs=rngs,
+            remat_policy=config.get("dino_remat_policy"),
+            **backbone_kwargs,
         )
-        attn_pool_def = nnx.Dict(
-            {
-                camera: AttentionPoolBlock(
-                    config.vit_embed_dim,
-                    config.vision_pool_num_heads,
-                    rngs=rngs,
-                    mlp_ratio=config.vision_pool_mlp_ratio,
-                )
-                for camera in self.camera_keys
-            }
-        )
+        img_backbone_def.set_bfloat16(config.dino_dtype == "bf16")
+
         vision_tokens_proj_def = nnx.Linear(config.vit_embed_dim, H, rngs=rngs)
         vision_camera_embed_def = nnx.Embed(num_embeddings=len(self.camera_keys), features=H, rngs=rngs)
 
@@ -91,12 +80,36 @@ class DiTPolicy(nnx.Module):
             task_to_hidden=task_to_hidden_def,
             cond_proj=cond_proj_def,
             img_backbone=img_backbone_def,
-            attn_pool_queries=attn_pool_queries_def,
-            attn_pool=attn_pool_def,
             vision_tokens_proj=vision_tokens_proj_def,
             vision_camera_embed=vision_camera_embed_def,
             dit=dit_def,
         )
+
+        # Standard ABC DiT pools final normalized DINO CLS + patch tokens using learned per-camera queries.
+        if not self.use_readouts:
+            attn_pool_queries_def = nnx.Dict(
+                {
+                    camera: nnx.Param(
+                        0.02
+                        * jax.random.normal(rngs.params(), (1, config.vision_pool_num_queries, config.vit_embed_dim))
+                    )
+                    for camera in self.camera_keys
+                }
+            )
+            attn_pool_def = nnx.Dict(
+                {
+                    camera: AttentionPoolBlock(
+                        config.vit_embed_dim,
+                        config.vision_pool_num_heads,
+                        rngs=rngs,
+                        mlp_ratio=config.vision_pool_mlp_ratio,
+                    )
+                    for camera in self.camera_keys
+                }
+            )
+
+            self.networks["attn_pool_queries"] = attn_pool_queries_def
+            self.networks["attn_pool"] = attn_pool_def
 
     def configure_optimizers(self):
         """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
@@ -129,7 +142,7 @@ class DiTPolicy(nnx.Module):
         )
 
     def pool_vision_tokens(self, vision_tokens):
-        """Pool vision tokens from (Nc, B, Np, D) to (B, Nc * Q, H), where Np is num_patches and Q is num_queries."""
+        """Pool visual features from (Nc, B, Np, D) to (Nc, B, Q, D)."""
         pooled_tokens = []
         for idx, camera in enumerate(self.camera_keys):
             tokens = vision_tokens[idx]  # Ordering must be the same as self.camera_keys.
@@ -137,33 +150,48 @@ class DiTPolicy(nnx.Module):
             queries = einops.repeat(queries, "1 q d -> b q d", b=tokens.shape[0])
             pooled_tokens.append(self.networks["attn_pool"][camera](tokens, queries))
 
+        return jnp.stack(pooled_tokens, axis=0)
+
+    def project_vision_tokens(self, vision_tokens):
+        """Project per-camera features, add camera embeddings, and flatten to (B, Nc * Q, H)."""
         Nc = len(self.camera_keys)
-        token_stack = jnp.stack(pooled_tokens, axis=1)
+        token_stack = einops.rearrange(vision_tokens, "nc b q d -> b nc q d")
         vision_tokens = self.networks["vision_tokens_proj"](token_stack)
         cam_embed = self.networks["vision_camera_embed"](jnp.arange(Nc))
         vision_tokens = vision_tokens + cam_embed[None, :, None, :]
         return einops.rearrange(vision_tokens, "b nc k d -> b (nc k) d")
 
-    def build_vision_tokens(self, images):
+    def build_vision_tokens(self, images, task_vec_clip=None):
         """Encode images as a sequence of vision tokens.
 
         Args:
             images: dict mapping camera names to ImageNet-normalized images of shape (B, 224, 224, 3).
+            task_vec_clip: pooled task embeddings (B, task_embed_dim), required for conditional DINO.
 
         Returns: vision tokens of shape (B, num_cameras * queries, hidden_size).
         """
+        if self.use_readouts and task_vec_clip is None:
+            raise ValueError("Conditional DINO requires task_vec_clip")
         B = images[self.camera_keys[0]].shape[0]
         num_cameras = len(self.camera_keys)
         if B * num_cameras <= 32:
             # Fuse small inference batches for better GPU utilization. TODO: should tune for our hardware.
             all_images = jnp.concatenate([images[cam] for cam in self.camera_keys])
-            all_tokens = self.networks["img_backbone"](all_images)
+            if self.use_readouts:
+                # Match concatenated images: all examples from camera 0, then camera 1, etc.
+                all_tasks = jnp.concatenate([task_vec_clip] * num_cameras, axis=0)
+                all_tokens = self.networks["img_backbone"](all_images, all_tasks)
+            else:
+                all_tokens = self.networks["img_backbone"](all_images)
             all_tokens = einops.rearrange(all_tokens, "(nc b) p d -> nc b p d", nc=num_cameras)
         else:
             # Process image batches sequentially (per-camera).
-            all_tokens = jnp.stack([self.networks["img_backbone"](images[cam]) for cam in self.camera_keys])
+            args = (task_vec_clip,) if self.use_readouts else ()
+            all_tokens = jnp.stack([self.networks["img_backbone"](images[cam], *args) for cam in self.camera_keys])
 
-        return self.pool_vision_tokens(all_tokens)
+        if not self.use_readouts:
+            all_tokens = self.pool_vision_tokens(all_tokens)
+        return self.project_vision_tokens(all_tokens)
 
     def compute_cond(self, state, task_vec_clip, t_cond):
         """Embed state, task, and diffusion time separately, then concatenate and embed jointly."""
@@ -238,7 +266,7 @@ class DiTPolicy(nnx.Module):
             x_t += prefix_noise_scale * jax.random.normal(self.rngs.training(), actions.shape) * prefix_mask
 
         # Assemble conditioning inputs.
-        vision_tokens = self.build_vision_tokens(batch["images"])
+        vision_tokens = self.build_vision_tokens(batch["images"], batch["task_vec_clip"])
         t_cond = t_per_position.squeeze(-1) if prefix_mask is not None else t[:, 0, 0]  # (B, T) or (B,)
         c = self.compute_cond(state, batch["task_vec_clip"], t_cond)
 
@@ -274,7 +302,7 @@ class DiTPolicy(nnx.Module):
         if noise is None:
             noise = jax.random.normal(self.rngs.sampling(), (B, self.chunk_length, self.action_dim))
 
-        vision_tokens = self.build_vision_tokens(batch["images"])
+        vision_tokens = self.build_vision_tokens(batch["images"], batch["task_vec_clip"])
         dt = -1.0 / num_steps
 
         def scan_fn(x_t: jax.Array, i: jax.Array):
@@ -305,7 +333,7 @@ class DiTPolicy(nnx.Module):
 
         noise_or_prefix = jnp.where(prefix_mask, action_prefix, noise)
 
-        vision_tokens = self.build_vision_tokens(batch["images"])
+        vision_tokens = self.build_vision_tokens(batch["images"], batch["task_vec_clip"])
         dt = -1.0 / num_steps
 
         def scan_fn(x_t: jax.Array, i: jax.Array):
@@ -340,7 +368,8 @@ def get_config():
             camera_keys=("top", "left", "right"),
             task_embed_dim=512,
             # Visual encoder.
-            vision_backbone="dinov3",  # Pretrained backbone model ("dinov3" or "clip").
+            vision_backbone="dinov3",  # Visual backbone ("clip", "dinov3", or "conditional_dinov3").
+            dino_num_readout_tokens=12,  # Number of readout tokens for conditional DINO.
             dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
             dino_remat_policy="nothing_saveable",  # Checkpoint policy for scanned DINO blocks.
             vit_embed_dim=768,

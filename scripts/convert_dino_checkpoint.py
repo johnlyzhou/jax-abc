@@ -11,7 +11,7 @@ import torch
 from flax import nnx
 
 from networks.dino import DinoVisionTransformer
-from utils.train_state import Constant
+from utils.nnx_utils import Constant
 
 
 def _huggingface_to_meta(tensors: dict[str, np.ndarray], depth: int) -> dict[str, np.ndarray]:

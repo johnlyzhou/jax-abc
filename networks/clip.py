@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from utils.nnx_utils import module_jit
-from utils.train_state import Constant, restore_model_state
+from utils.nnx_utils import Constant, module_jit
+from utils.train_state import restore_model_state
 
 SOT_TOKEN = "<|startoftext|>"
 EOT_TOKEN = "<|endoftext|>"

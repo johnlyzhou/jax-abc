@@ -16,6 +16,18 @@ R = TypeVar("R")
 nonpytree_field = partial(flax.struct.field, pytree_node=False)
 
 
+class Constant(nnx.Variable):
+    """Variable type to store constants."""
+
+    pass
+
+
+class FrozenState(nnx.Variable):
+    """Variable type to safely store non-trainable reference weights."""
+
+    pass
+
+
 def count_params(state: nnx.State):
     return sum(math.prod(x.shape) if hasattr(x, "shape") else 1 for x in jax.tree_util.tree_leaves(state))
 
@@ -110,7 +122,7 @@ class PathRegex:
 
 def merge_params(loaded_params, params, *, missing_regex: str):
     """Merges the loaded parameters with the reference parameters. Modifies the LAP-VLA implementation to handle
-    integer path components (e.g., in nnx.Sequential containers).
+    integer path components (e.g., in nnx.Sequential containers) and ensures shapes match as well.
 
     Args:
         loaded_params: The parameters to merge.
@@ -136,23 +148,34 @@ def merge_params(loaded_params, params, *, missing_regex: str):
     for ks, v in loaded_by_str.items():
         if ks in ref_by_str:
             orig_k, ref_v = ref_by_str[ks]
+            if v.shape != ref_v.shape:
+                raise ValueError(f"{ks}: expected shape {ref_v.shape}, got {v.shape}")
             result[orig_k] = v.astype(ref_v.dtype) if v.dtype != ref_v.dtype else v
         else:
             unmatched.append(ks)
     if unmatched:
         print(f"Model missing the following loaded weights: {unmatched}")
 
-    unmatched = []
-    for ks, v in ref_by_str.items():
-        if ks not in loaded_by_str:
-            unmatched.append(ks)
-
-    if unmatched:
-        print(f"Loaded checkpoint missing the following model weights: {unmatched}")
-
     pattern = re.compile(missing_regex)
+    missing = []
     for ks, (orig_k, ref_v) in ref_by_str.items():
-        if pattern.fullmatch(ks) and orig_k not in result:
-            result[orig_k] = ref_v
+        if orig_k not in result:
+            if pattern.fullmatch(ks):
+                result[orig_k] = ref_v
+            else:
+                missing.append(ks)
+    if missing:
+        raise ValueError(f"Loaded checkpoint missing required model weights: {missing}")
 
     return flax.traverse_util.unflatten_dict(result)
+
+
+def load_pretrained_params(model: nnx.Module, state, *, missing_regex: str = "") -> None:
+    """Load parameters and persistent constants, retaining only explicitly allowed missing weights."""
+    weight_filter = nnx.Any(nnx.Param, Constant)
+    reference = nnx.state(model, weight_filter)
+    if isinstance(state, nnx.State):
+        state = state.filter(weight_filter).to_pure_dict()
+    merged = merge_params(state, reference.to_pure_dict(), missing_regex=missing_regex)
+    reference.replace_by_pure_dict(merged)
+    nnx.update(model, reference)
