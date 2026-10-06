@@ -201,6 +201,7 @@ def main(_):
     train_state = GradAccTrainState.create(
         agent,
         tx=tx,
+        filter_fn=agent.configure_filter(),
         loss_fn=lambda model, batch, **kwargs: model(batch, **kwargs),
         axis_name="dp",
     )

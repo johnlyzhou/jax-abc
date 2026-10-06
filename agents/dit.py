@@ -9,6 +9,9 @@ from networks.dino import ConditionalDinoVisionBackbone, DinoVisionBackbone
 from networks.dit import AttentionPoolBlock, DiffusionTransformer
 from networks.embeddings import TimestepEmbedder
 from utils.math import masked_mse
+from utils.nnx_utils import PathRegex
+
+PRETRAINED_DINO = PathRegex(r"networks/img_backbone/dinov3_model/(?!cond_proj/|readout_tokens$).*")
 
 
 class DiTPolicy(nnx.Module):
@@ -111,14 +114,22 @@ class DiTPolicy(nnx.Module):
             self.networks["attn_pool_queries"] = attn_pool_queries_def
             self.networks["attn_pool"] = attn_pool_def
 
+    def configure_filter(self):
+        """Select policy parameters, optionally freezing pretrained DINO weights."""
+        trainable = nnx.All(nnx.Param, PathRegex(r"networks/.*"))
+        if not self.config.get("freeze_dino", False):
+            return trainable
+        return nnx.All(trainable, nnx.Not(PRETRAINED_DINO))
+
     def gradient_metrics(self, grads):
         """Measure DINO parameter gradients from the policy loss before clipping."""
         if not self.config.get("log_dino_grad_norms", True):
             return {}
-        networks = grads.get("networks", {})
-        backbone = networks["img_backbone"]["dinov3_model"]
+        if self.config.freeze_dino and not self.use_readouts:
+            return {}
+        backbone = grads["networks"]["img_backbone"]["dinov3_model"]
         metrics = {"dino_grad_norm/total": optax.global_norm(jax.tree.map(lambda g: g.astype(jnp.float32), backbone))}
-        if "blocks" in backbone:
+        if not self.config.freeze_dino:
             # Reduce parameter dimensions only, then combine all leaves in each block.
             squared_norms = jnp.zeros((self.config.vit_depth,), dtype=jnp.float32)
             for grad in jax.tree.leaves(backbone["blocks"]):
@@ -128,7 +139,7 @@ class DiTPolicy(nnx.Module):
         return metrics
 
     def configure_optimizers(self):
-        """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
+        """Configure AdamW with warmup, global clipping, and separate pretrained/scratch learning rates."""
         config = self.config
 
         def learning_rate(step):
@@ -145,14 +156,18 @@ class DiTPolicy(nnx.Module):
             )
 
         def param_labels(params):
-            backbone_path = (jax.tree_util.DictKey("networks"), jax.tree_util.DictKey("img_backbone"))
-            return jax.tree.map_with_path(lambda path, _: "backbone" if path[:2] == backbone_path else "head", params)
+            def label(path, _):
+                # Match dictionary paths and ignore the VariableState value attribute.
+                names = tuple(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
+                return "pretrained" if PRETRAINED_DINO(names, None) else "scratch"
+
+            return jax.tree.map_with_path(label, params)
 
         # Clip over all parameters together, before splitting into optimizer groups.
         return optax.chain(
             optax.clip_by_global_norm(config.max_grad_norm),
             optax.multi_transform(
-                {"head": adamw(1.0), "backbone": adamw(config.vision_lr_scale)},
+                {"scratch": adamw(1.0), "pretrained": adamw(config.vision_lr_scale)},
                 param_labels,
             ),
         )
@@ -385,6 +400,7 @@ def get_config():
             task_embed_dim=512,
             # Visual encoder.
             vision_backbone="dinov3",  # Visual backbone ("clip", "dinov3", or "conditional_dinov3").
+            freeze_dino=False,  # Freeze pretrained DINO components.
             dino_num_readout_tokens=12,  # Number of readout tokens for conditional DINO.
             dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
             dino_remat_policy="nothing_saveable",  # Checkpoint policy for scanned DINO blocks.
@@ -402,7 +418,7 @@ def get_config():
             adam_beta2=0.95,
             adam_epsilon=1e-8,
             max_grad_norm=10.0,
-            vision_lr_scale=0.1,
+            vision_lr_scale=0.1,  # Learning rate multiplier for pretrained vision backbone weights.
             log_dino_grad_norms=True,  # Per-block policy-loss gradients, before clipping/optimizer scaling.
             # Action sampling for validation.
             num_diffusion_steps=10,
