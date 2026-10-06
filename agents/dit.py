@@ -146,6 +146,13 @@ class DiTPolicy(nnx.Module):
             # Linear warmup.
             return config.learning_rate * jnp.minimum((step + 1) / max(config.lr_warmup_steps, 1), 1.0)
 
+        def decay_mask(params):
+            def should_decay(path, _):
+                names = tuple(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
+                return names[-1] != "readout_tokens" and (not config.decay_kernel_only or names[-1] == "kernel")
+
+            return jax.tree.map_with_path(should_decay, params)
+
         def adamw(lr_scale):
             return optax.adamw(
                 learning_rate=lambda step: lr_scale * learning_rate(step),
@@ -153,6 +160,7 @@ class DiTPolicy(nnx.Module):
                 b2=config.adam_beta2,
                 eps=config.adam_epsilon,
                 weight_decay=config.weight_decay,
+                mask=decay_mask,
             )
 
         def param_labels(params):
@@ -414,6 +422,7 @@ def get_config():
             learning_rate=1e-4,
             lr_warmup_steps=1000,
             weight_decay=0.01,
+            decay_kernel_only=False,  # Apply weight decay only to kernel parameters.
             adam_beta1=0.9,
             adam_beta2=0.95,
             adam_epsilon=1e-8,
