@@ -146,12 +146,14 @@ class DiTPolicy(nnx.Module):
             # Linear warmup.
             return config.learning_rate * jnp.minimum((step + 1) / max(config.lr_warmup_steps, 1), 1.0)
 
-        def decay_mask(params):
-            def should_decay(path, _):
-                names = tuple(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
-                return names[-1] != "readout_tokens" and (not config.decay_kernel_only or names[-1] == "kernel")
+        no_decay = PathRegex(config.weight_decay_mask)
 
-            return jax.tree.map_with_path(should_decay, params)
+        def param_path(path):
+            """Match dictionary paths and ignore the VariableState value attribute."""
+            return tuple(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
+
+        def decay_mask(params):
+            return jax.tree.map_with_path(lambda path, _: not no_decay(param_path(path), None), params)
 
         def adamw(lr_scale):
             return optax.adamw(
@@ -164,12 +166,9 @@ class DiTPolicy(nnx.Module):
             )
 
         def param_labels(params):
-            def label(path, _):
-                # Match dictionary paths and ignore the VariableState value attribute.
-                names = tuple(key.key for key in path if isinstance(key, jax.tree_util.DictKey))
-                return "pretrained" if PRETRAINED_DINO(names, None) else "scratch"
-
-            return jax.tree.map_with_path(label, params)
+            return jax.tree.map_with_path(
+                lambda path, _: "pretrained" if PRETRAINED_DINO(param_path(path), None) else "scratch", params
+            )
 
         # Clip over all parameters together, before splitting into optimizer groups.
         return optax.chain(
@@ -422,7 +421,7 @@ def get_config():
             learning_rate=1e-4,
             lr_warmup_steps=1000,
             weight_decay=0.01,
-            decay_kernel_only=False,  # Apply weight decay only to kernel parameters.
+            weight_decay_mask=r".*/(bias|scale|gamma|fourier_w)",  # Standard weight decay masking.
             adam_beta1=0.9,
             adam_beta2=0.95,
             adam_epsilon=1e-8,
