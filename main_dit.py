@@ -57,7 +57,7 @@ flags.DEFINE_string("restore_model_path", None, "Model-only checkpoint file path
 flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 10, "Logging interval.")
 flags.DEFINE_integer("validation_interval", 500, "Validation loss interval.")
-flags.DEFINE_integer("latest_checkpoint_interval", 50, "Rolling recovery-checkpoint interval.")
+flags.DEFINE_integer("latest_checkpoint_interval", 200, "Rolling recovery-checkpoint interval.")
 flags.DEFINE_integer("checkpoint_interval", 5000, "Periodic TrainState checkpoint interval.")
 flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
 
