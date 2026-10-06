@@ -89,6 +89,8 @@ class TrainState(flax.struct.PyTreeNode):
         """Compute gradients and apply the configured optimizer to selected parameters."""
         diff_state = nnx.DiffState(0, self.filter_fn)
         (loss, info), grads = nnx.value_and_grad(self.loss_fn, argnums=diff_state, has_aux=True)(model, batch)
+        if hasattr(model, "gradient_metrics"):
+            info.update(model.gradient_metrics(grads))
         params = nnx.state(model, self.filter_fn)
         updates, new_opt_state = self.tx.update(grads, self.opt_state, params)
         new_params = optax.apply_updates(params, updates)
@@ -199,6 +201,8 @@ class GradAccTrainState(TrainState):
         nnx.update(model, other_state)
         if self.axis_name is not None:
             nnx.update(model, rng_keys)
+        if hasattr(model, "gradient_metrics"):
+            info.update(model.gradient_metrics(grads))
         updates, new_opt_state = self.tx.update(grads, self.opt_state, params)
         new_params = optax.apply_updates(params, updates)
         info.update(loss=loss, grad_norm=optax.global_norm(grads), param_norm=optax.global_norm(new_params))

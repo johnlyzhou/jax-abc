@@ -111,6 +111,22 @@ class DiTPolicy(nnx.Module):
             self.networks["attn_pool_queries"] = attn_pool_queries_def
             self.networks["attn_pool"] = attn_pool_def
 
+    def gradient_metrics(self, grads):
+        """Measure DINO parameter gradients from the policy loss before clipping."""
+        if not self.config.get("log_dino_grad_norms", True):
+            return {}
+        networks = grads.get("networks", {})
+        backbone = networks["img_backbone"]["dinov3_model"]
+        metrics = {"dino_grad_norm/total": optax.global_norm(jax.tree.map(lambda g: g.astype(jnp.float32), backbone))}
+        if "blocks" in backbone:
+            # Reduce parameter dimensions only, then combine all leaves in each block.
+            squared_norms = jnp.zeros((self.config.vit_depth,), dtype=jnp.float32)
+            for grad in jax.tree.leaves(backbone["blocks"]):
+                squared_norms += jnp.sum(jnp.square(grad.astype(jnp.float32)), axis=tuple(range(1, grad.ndim)))
+            norms = jnp.sqrt(squared_norms)
+            metrics.update({f"dino_grad_norm/block_{i:02d}": norms[i] for i in range(self.config.vit_depth)})
+        return metrics
+
     def configure_optimizers(self):
         """Configure AdamW optimizer with linear warmup, global clipping, and optional scaled vision learning rate."""
         config = self.config
@@ -387,6 +403,7 @@ def get_config():
             adam_epsilon=1e-8,
             max_grad_norm=10.0,
             vision_lr_scale=0.1,
+            log_dino_grad_norms=True,  # Per-block policy-loss gradients, before clipping/optimizer scaling.
             # Action sampling for validation.
             num_diffusion_steps=10,
             # RTC-style prefix conditioning.
