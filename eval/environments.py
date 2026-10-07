@@ -1,16 +1,12 @@
-"""Gym-style, chunk-stepping evaluation environments for ABC simulators.
-
-All observations have a leading world axis, including CPU evaluation (width 1).
-reset(seed=[...], options=...) returns (observation, infos); step(actions) takes
-(B, T, A) physical actions and returns (observation, reward, terminated,
-truncated, infos). Rewards are the latest task scores, not sums over the chunk.
-Termination and timeout are checked after every control action. There is no
-implicit autoreset. This is a small Gym-style interface, not a Gymnasium Env
-subclass: camera spaces and the chunk length are determined by the policy.
-"""
+"""Gym-style environments for ABC simulators with support for multi-step action chunks and parallel execution."""
 
 import copy
 import dataclasses
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from abc_minimal.sim_env import SimTaskEnv
+    from abc_sim.batched_env import BatchedWarpYAMEnv
 
 import numpy as np
 
@@ -28,15 +24,16 @@ def world_eval(result, index, per_world_keys):
 
 
 class ABCBackend:
-    """Normalize the two upstream simulator APIs without policy or rollout logic."""
+    """Wrap the two different simulator APIs (CPU or parallel MJWarp) into a single API with a leading batch axis."""
 
-    def __init__(self, env, *, num_envs=1, parallel=False):
-        """Wrap an existing CPU SimTaskEnv or upstream MJWarp batch."""
-        self.env, self.num_envs, self.parallel = env, num_envs, parallel
+    def __init__(self, env: SimTaskEnv | BatchedWarpYAMEnv, *, num_envs: int = 1, parallel: bool = False):
+        self.env = env
+        self.num_envs = num_envs
+        self.parallel = parallel
 
     @property
     def physics(self):
-        """Read timing after reset, when the scene has been constructed."""
+        """Read timing after reset, once the scene has been constructed."""
         return resolved_physics(self.env, parallel=self.parallel)
 
     def reset(self, seeds, options):
@@ -56,6 +53,7 @@ class ABCBackend:
         return self._batch(obs), infos
 
     def _batch(self, obs):
+        """Add a leading batch axis to single-env return values."""
         if self.parallel:
             return obs
         return {
@@ -81,7 +79,7 @@ class ABCBackend:
             result = self.env.step(actions)
             return self.scores(result), np.isfinite(self.env.qpos).all(axis=1)
         self.env.step_one(actions[0])
-        # Preserve CPU behavior: upstream errors propagate; no new retry policy.
+        # Preserve CPU behavior where upstream errors propagate and there is no new retry policy.
         return self.scores(), np.ones(1, dtype=bool)
 
     def images(self):
@@ -95,19 +93,23 @@ class ABCBackend:
 
 
 class SimulationEnv:
-    """Apply episode limits and freeze finished slots around a simulator backend.
+    """Apply episode limits, and mask observations and freeze episode statistics for terminated episodes."""
 
-    MJWarp still advances finished physical slots with zero actions. Their
-    observations are masked and their episode statistics remain frozen. An
-    optional on_step(env, active_before_step) callback observes control steps,
-    allowing video recording without putting I/O in the rollout loop.
-    """
-
-    def __init__(self, backend, *, task, execute_chunk_dim=15, num_chunks=None, timeout_seconds=None):
-        """Configure task limits; resolve actual control timing on reset."""
-        self.backend, self.num_envs = backend, backend.num_envs
-        self.task, self.execute_chunk_dim = task, execute_chunk_dim
-        self.num_chunks, self.timeout_seconds = num_chunks, timeout_seconds
+    def __init__(
+        self,
+        backend: ABCBackend,
+        *,
+        task: str,
+        execute_chunk_dim: int = 15,
+        num_chunks: int | None = None,
+        timeout_seconds: float | None = None,
+    ):
+        self.backend = backend
+        self.num_envs = backend.num_envs
+        self.task = task
+        self.execute_chunk_dim = execute_chunk_dim
+        self.num_chunks = num_chunks
+        self.timeout_seconds = timeout_seconds
         self.metadata = {
             "timing_scope": "batch" if backend.parallel else "world",
             "record_terminal_frames": backend.parallel,
@@ -122,17 +124,19 @@ class SimulationEnv:
 
     @property
     def active(self):
-        """Identify slots whose episodes have not ended."""
+        """Identify worlds whose episodes have not ended."""
         return ~(self.terminated | self.truncated)
 
-    def reset(self, *, seed, options=None):
-        """Reset exactly num_envs worlds; return observations and per-world info."""
+    def reset(self, *, seed: list, options: dict | None = None):
+        """Reset all worlds."""
         seeds = [int(s) for s in seed]
         if len(seeds) != self.num_envs:
             raise ValueError("seed must contain exactly num_envs entries")
         self._ready = False
         obs, infos = self.backend.reset(seeds, options)
         physics = self.physics
+
+        # Set internal simulator states.
         self.control_dt = physics["physics_dt"] * physics["control_decimation"]
         self.horizon = resolve_horizon(
             self.task,
@@ -153,6 +157,7 @@ class SimulationEnv:
         return self._observation, self._infos()
 
     def _mask(self, obs):
+        """Mask out observations from terminated worlds."""
         state = as_numpy(obs["state"]).copy()
         state[~self.active] = 0
         images = {k: as_numpy(v).copy() for k, v in obs["images"].items()}
@@ -182,16 +187,17 @@ class SimulationEnv:
     def step(self, actions):
         """Execute a chunk, checking termination and truncation per action.
 
-        Finished slots return their frozen final reward/info and zeroed
-        observations. At whole-batch completion the observation is the last
-        observation with all slots masked; terminal images are available via
-        render(), without forcing a redundant policy-camera render.
+        Terminated worlds return their frozen final reward/info and masked observations. When all worlds are
+        completed, the returned observation is fully masked, which  saves an extra camera render at the end that is
+        unused by the policy. However, terminal images can be retrieved via render().
         """
         if not self._ready or not self.active.any():
-            raise RuntimeError("Call reset before stepping a new episode cohort")
+            raise RuntimeError("No active worlds, call reset first.")
+
         actions = np.asarray(actions)
         if actions.ndim != 3 or actions.shape[0] != self.num_envs or actions.shape[1] != self.execute_chunk_dim:
-            raise ValueError("actions must have shape (num_envs, execute_chunk_dim, action_dim)")
+            raise ValueError("Actions must have shape (num_envs, execute_chunk_dim, action_dim).")
+
         for offset in range(actions.shape[1]):
             active = self.active.copy()
             action = actions[:, offset].copy()
@@ -235,7 +241,7 @@ def make_env(
     num_chunks=None,
     timeout_seconds=None,
 ):
-    """Build a local adapter; import simulator dependencies only when needed."""
+    """Build an environment and wrap it in SimulationEnv."""
     import abc_sim
     from abc_minimal.sim_env import SimTaskEnv
 
@@ -257,5 +263,9 @@ def make_env(
         )
     backend = ABCBackend(raw, num_envs=parallel_worlds or 1, parallel=bool(parallel_worlds))
     return SimulationEnv(
-        backend, task=task, execute_chunk_dim=execute_chunk_dim, num_chunks=num_chunks, timeout_seconds=timeout_seconds
+        backend,
+        task=task,
+        execute_chunk_dim=execute_chunk_dim,
+        num_chunks=num_chunks,
+        timeout_seconds=timeout_seconds,
     )
