@@ -257,23 +257,30 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         cond_embed_dim: int,
         num_readout_tokens: int = 12,
         remat_policy: str | None = None,
+        num_cameras: int = 1,
     ):
         super().__init__(embed_dim, depth, num_heads, rngs, remat_policy=remat_policy)
         self.num_readout_tokens = num_readout_tokens
+        self.num_cameras = num_cameras
         self.cond_embed_dim = cond_embed_dim
         self.cond_proj = Linear(cond_embed_dim, embed_dim, rngs=rngs)
         token_init = nnx.initializers.normal(stddev=0.02)
-        self.readout_tokens = nnx.Param(token_init(rngs.params(), (1, self.num_readout_tokens, embed_dim)))
+        self.readout_tokens = nnx.Param(token_init(rngs.params(), (num_cameras, num_readout_tokens, embed_dim)))
 
-    def encode_tokens(self, images, cond_tokens):
+    def encode_tokens(self, images, cond_tokens, camera_ids: int | jax.Array | None = None):
         """Return normalized [CLS, readouts, patches] for conditioning inputs [B, D] or [B, T, D].
 
         Token order is [CLS, storage, conditioning, readout tokens, patches]. Conditioning and readout tokens
         attend to all other tokens and evolve jointly, whereas image tokens attend only to other image tokens.
+        Uses camera_ids to select learned per-camera readouts using a scalar camera index or one index per image [B].
         """
 
         if cond_tokens.ndim == 2:
             cond_tokens = cond_tokens[:, None, :]
+        if camera_ids is None and self.num_cameras != 1:
+            raise ValueError("camera_ids is required for multi-camera readouts")
+        camera_ids = 0 if camera_ids is None else camera_ids
+        camera_ids = jnp.broadcast_to(jnp.asarray(camera_ids, dtype=jnp.int32), (images.shape[0],))
 
         visual, rope = self._embed_image_tokens(images)
         cond_start = 1 + self.N_STORAGE_TOKENS
@@ -283,7 +290,7 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
             [
                 visual[:, :cond_start],
                 self.cond_proj(cond_tokens),
-                einops.repeat(self.readout_tokens.value, "1 n d -> b n d", b=images.shape[0]),
+                self.readout_tokens.value[camera_ids],
                 visual[:, cond_start:],
             ],
             axis=1,
@@ -295,9 +302,9 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         # Drop storage and conditioning tokens.
         return jnp.concatenate([x[:, :1], x[:, readout_start:]], axis=1)
 
-    def encode_readout_tokens(self, images, conditioning_tokens):
+    def encode_readout_tokens(self, images, conditioning_tokens, camera_ids: int | jax.Array | None = None):
         """Return normalized readout features for the supplied conditioning tokens."""
-        return self.encode_tokens(images, conditioning_tokens)[:, 1 : 1 + self.num_readout_tokens]
+        return self.encode_tokens(images, conditioning_tokens, camera_ids)[:, 1 : 1 + self.num_readout_tokens]
 
 
 class DinoVisionBackbone(nnx.Module):
@@ -344,6 +351,7 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
         cond_embed_dim: int,
         num_readout_tokens: int = 12,
         remat_policy: str | None = None,
+        num_cameras: int = 1,
     ):
         self.dinov3_model = ConditionalDinoVisionTransformer(
             embed_dim=embed_dim,
@@ -352,11 +360,12 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
             rngs=rngs,
             cond_embed_dim=cond_embed_dim,
             num_readout_tokens=num_readout_tokens,
+            num_cameras=num_cameras,
             remat_policy=remat_policy,
         )
         self.bfloat16 = False
 
-    def __call__(self, images, conditioning_tokens):
+    def __call__(self, images, conditioning_tokens, camera_ids=None):
         """Return readout features for images and conditioning inputs [B, D] or [B, T, D]."""
-        tokens = self.dinov3_model.encode_readout_tokens(images, conditioning_tokens)
+        tokens = self.dinov3_model.encode_readout_tokens(images, conditioning_tokens, camera_ids)
         return tokens.astype(jnp.float32) if self.bfloat16 else tokens
