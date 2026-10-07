@@ -10,7 +10,7 @@ from eval.abc_policy import DiTActor
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import EvaluationConfig, aggregate, evaluate, rollout
 from eval.video import EpisodeVideos
-from scripts.check_batched_eval import FakeEnv, FakePolicy
+from tests.check_batched_eval import FakeEnv, FakePolicy
 
 
 class EvaluationInterfaceTest(unittest.TestCase):

@@ -346,14 +346,6 @@ The evaluator derives per-world JAX sampling keys from the policy seed, global
 episode index, and chunk index. Sampling for one episode is independent of batch
 width and earlier episodes' lengths. DiT converts these keys into diffusion noise.
 
-Run the small inference-unit and rollout-alignment checks on CPU:
-
-```bash
-JAX_PLATFORMS=cpu python -m scripts.check_eval_sim
-JAX_PLATFORMS=cpu python -m scripts.check_batched_eval
-JAX_PLATFORMS=cpu python -m scripts.check_evaluation
-```
-
 ## Changelog
 
 Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree/6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0).

@@ -1,6 +1,8 @@
 results/
 experiments/
 tests/*
+!tests/check_*
+!tests/inspect_*
 # Keep datasets at the repository root.
 /data/
 exp/
