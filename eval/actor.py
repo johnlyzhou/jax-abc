@@ -2,7 +2,10 @@
 
 import numpy as np
 
-from eval.common import policy_rng
+
+def policy_rng(seed, world_index):
+    """Give each world its own stream, independent of batch width and early stops."""
+    return np.random.default_rng([seed, world_index])
 
 
 class ChunkActor:

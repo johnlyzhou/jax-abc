@@ -15,11 +15,10 @@ from flax import nnx
 from ml_collections import ConfigDict
 
 from eval.abc_policy import JaxInferencePolicy
-from eval.abc_tasks import resolve_horizon
 from eval.actor import ChunkActor
-from eval.common import jsonable, rollout_over
-from eval.environments import ABCBackend, SimulationEnv
+from eval.environments import ABCBackend, SimulationEnv, resolve_horizon, rollout_over
 from eval.evaluation import rollout
+from eval_sim import jsonable
 
 
 def rollout_world(raw, policy, args, seed):

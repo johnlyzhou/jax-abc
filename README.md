@@ -170,12 +170,12 @@ need to be deserialized on the host; model-only exports use less host memory.
 The library is organized around one shared rollout loop, following the separation
 of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
 
-- `eval/environments.py`: upstream CPU/MJWarp adapters, task termination and time limits.
+- `eval/task_configs.py`: task timeout settings and their sources.
+- `eval/environments.py`: upstream CPU/MJWarp adapters, task termination and time-limit resolution.
 - `eval/actor.py`: per-episode sampling streams and executed-action prefix state.
 - `eval/evaluation.py`: cohort selection, reusable `rollout`/`evaluate`, and metric aggregation.
 - `eval/video.py`: streaming per-world videos and writer cleanup.
-- `eval/reporting.py`: checkpoint/simulator provenance and JSON output.
-- `eval_sim.py`: CLI validation and component construction.
+- `eval_sim.py`: CLI validation, component construction, and JSON output.
 
 `SimulationEnv` uses Gym-style `reset(seed=[...], options=...) -> (obs, infos)`
 and `step(actions) -> (obs, rewards, terminated, truncated, infos)`. It is a
@@ -233,7 +233,7 @@ Assets must be visible under the **imported** `abc_sim/models/assets` directory.
 Link that directory to the reference checkout's assets, or run with
 `PYTHONPATH="$HOME/abc${PYTHONPATH:+:$PYTHONPATH}"` to use
 the reference checkout directly. Keep the reference revision pinned; the output
-records installed package provenance and a hash of imported simulator sources.
+records the local repository commit ID and whether the checkout has uncommitted changes.
 
 Run a two-chunk smoke test on an available GPU, supplying an unused output
 folder:
@@ -267,7 +267,7 @@ positions in each prediction. This differs from RTC's upcoming-action prefix
 and is recorded as a synchronous protocol. The wrapper also exposes prefix
 conditioning directly for future RTC integration.
 
-Task-specific time budgets live in `eval/abc_tasks.py`. With neither horizon
+Task-specific time budgets live in `eval/task_configs.py`. With neither horizon
 flag supplied, bottles use 120 simulated seconds and dish rack uses 180 seconds,
 following the paper's Appendix G, Table 3. The bottles budget is also mapped to
 the put-bottles scene. Mugs and unlisted tasks retain the reference's 236-chunk
@@ -288,7 +288,12 @@ For task evaluation, use at least `--num-worlds 50`, with fixed seeds and
 protocol across checkpoints. Short smoke
 runs only check integration. `summary.json` includes strict `success_rate`,
 final `mean_reward`, `mean_max_progress`, per-world task metadata and timings,
-resolved physics, checkpoint configuration, and normalization provenance.
+resolved physics, key rollout settings, and the local repository commit ID.
+The compact `jax_abc_sim_eval/v2` output omits package/source hashes, full model
+configuration, scene-state dumps, per-chunk timings, and repeated per-world horizons.
+The library evaluator still returns the detailed episode records. Git revision
+is captured when evaluation starts; `repo_dirty` includes staged and unstaged changes to tracked files,
+excluding untracked files. Both revision fields are null if the checkout has no accessible Git metadata.
 Videos are subsampled with `--video-every-n-actions` (default 15); playback is
 approximately real time. Output folders with existing results are rejected.
 Sequential trials reset the robot to its home pose, avoiding upstream's carried-pose

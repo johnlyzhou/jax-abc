@@ -1,7 +1,10 @@
 """Gym-style environments for ABC simulators with support for multi-step action chunks and parallel execution."""
 
+from __future__ import annotations
+
 import copy
 import dataclasses
+import math
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -10,8 +13,55 @@ if TYPE_CHECKING:
 
 import numpy as np
 
-from eval.abc_tasks import resolve_horizon
-from eval.common import as_numpy, resolved_physics, rollout_over
+from eval.task_configs import TASK_EVAL_CONFIGS, TaskEvalConfig
+
+
+@dataclasses.dataclass(frozen=True)
+class EvalHorizon:
+    """Resolved budget at the environment's actual control timestep."""
+
+    max_steps: int
+    max_chunks: int
+    control_dt: float
+    timeout_seconds: float | None
+    source: str
+
+
+def resolve_horizon(task, control_dt, execute_chunk_dim, *, num_chunks=None, timeout_seconds=None):
+    """Resolve explicit overrides before task defaults, rounding up to an action.
+
+    Seconds measure simulated control time, excluding reset settling and policy
+    inference. The final chunk may be partial; overshoot is less than one action.
+    """
+    if not math.isfinite(control_dt) or control_dt <= 0 or execute_chunk_dim <= 0:
+        raise ValueError("Control timestep and executed chunk length must be positive")
+    if num_chunks is not None and timeout_seconds is not None:
+        raise ValueError("Specify either num_chunks or timeout_seconds, not both")
+    config = TASK_EVAL_CONFIGS.get(task, TaskEvalConfig())
+    if num_chunks is not None:
+        if num_chunks <= 0:
+            raise ValueError("num_chunks must be positive")
+        return EvalHorizon(num_chunks * execute_chunk_dim, num_chunks, control_dt, None, "explicit num_chunks")
+    source = "explicit timeout_seconds" if timeout_seconds is not None else config.source
+    timeout_seconds = config.timeout_seconds if timeout_seconds is None else timeout_seconds
+    if timeout_seconds is None:
+        return EvalHorizon(config.fallback_chunks * execute_chunk_dim, config.fallback_chunks, control_dt, None, source)
+    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("timeout_seconds must be finite and positive")
+    max_steps = max(1, math.ceil(timeout_seconds / control_dt - 1e-9))
+    return EvalHorizon(max_steps, math.ceil(max_steps / execute_chunk_dim), control_dt, timeout_seconds, source)
+
+
+def as_numpy(value):
+    """Copy Torch observations to the host; leave NumPy observations as arrays."""
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().numpy()
+    return np.asarray(value)
+
+
+def rollout_over(result):
+    """Maintenance tasks finish on failure; other tasks finish on success."""
+    return bool(result["ever_failed"] if "ever_failed" in result else result["ever_success"])
 
 
 def world_eval(result, index, per_world_keys):
@@ -34,7 +84,15 @@ class ABCBackend:
     @property
     def physics(self):
         """Read timing after reset, once the scene has been constructed."""
-        return resolved_physics(self.env, parallel=self.parallel)
+        base = self.env.base_env if self.parallel else self.env.env
+        dt = float(base.model.opt.timestep)
+        decimation = int(base._control_decimation)
+        return {
+            "backend": "mjwarp" if self.parallel else "cpu_mujoco",
+            "physics_dt": dt,
+            "control_decimation": decimation,
+            "control_hz": 1 / (dt * decimation),
+        }
 
     def reset(self, seeds, options):
         """Reset the entire cohort and report actual simulator seeds."""

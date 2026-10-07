@@ -5,7 +5,12 @@ from pathlib import Path
 
 import numpy as np
 
-from eval.common import as_numpy, video_frame
+from eval.environments import as_numpy
+
+
+def video_frame(images, cameras):
+    """Join CHW camera images horizontally for a rollout video."""
+    return np.concatenate([np.asarray(images[c]).transpose(1, 2, 0) for c in cameras], axis=1)
 
 
 class VideoRecorder:

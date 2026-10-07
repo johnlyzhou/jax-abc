@@ -1,15 +1,87 @@
 """Run synchronous ABC simulation evaluation on CPU MuJoCo or parallel MJWarp."""
 
 import argparse
+import dataclasses
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
+
+import numpy as np
 
 from eval.actor import ChunkActor
 from eval.environments import make_env
-from eval.evaluation import EvaluationConfig, evaluate
-from eval.reporting import write_summary
+from eval.evaluation import EvaluationConfig, aggregate, evaluate
+
+
+def jsonable(value):
+    """Convert simulator NumPy metadata for JSON output."""
+    if dataclasses.is_dataclass(value):
+        return dataclasses.asdict(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"Cannot serialize {type(value)}")
+
+
+def repo_revision():
+    """Record the evaluation checkout's commit and whether it has local changes."""
+    root = Path(__file__).resolve().parent
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"repo_commit": None, "repo_dirty": None}
+    return {"repo_commit": commit, "repo_dirty": bool(status.strip())}
+
+
+def write_summary(out, args, policy, worlds, physics, revision):
+    """Write scores, rollout settings, and the repository revision to summary.json."""
+    episodes = [{k: v for k, v in w.items() if k not in {"randomization", "chunk_metrics", "horizon"}} for w in worlds]
+    summary = {
+        "format": "jax_abc_sim_eval/v2",
+        **revision,
+        "checkpoint": str(Path(args.checkpoint).resolve()),
+        "source_step": policy.source_step,
+        "task": args.task,
+        "prompt": args.prompt,
+        "protocol": "synchronous",
+        "arm_reset": "upstream_batch_reset" if args.parallel_worlds else "home_each_trial",
+        "policy_noise": "per_world_seed_v1",
+        "config": {
+            key: getattr(args, key)
+            for key in (
+                "seed",
+                "policy_seed",
+                "parallel_worlds",
+                "execute_chunk_dim",
+                "prefix_length",
+                "diffusion_steps",
+            )
+        },
+        "resolved_physics": physics,
+        "resolved_horizon": worlds[0]["horizon"],
+        **aggregate(episodes),
+    }
+    if args.randomization:
+        summary["config"]["randomization"] = json.loads(args.randomization)
+    temporary = out / "summary.json.tmp"
+    temporary.write_text(json.dumps(summary, default=jsonable, indent=2) + "\n")
+    temporary.replace(out / "summary.json")
+    print(f"success_rate={summary['success_rate']}; wrote {out / 'summary.json'}", flush=True)
+    return summary
 
 
 def validate_parallel(args):
@@ -65,6 +137,7 @@ def parser():
 def main():
     """Load one policy, evaluate independent scenes, and write summary.json."""
     args = parser().parse_args()
+    revision = repo_revision()
     for name in (
         "num_worlds",
         "execute_chunk_dim",
@@ -140,7 +213,7 @@ def main():
         physics = env.physics
     finally:
         env.close()
-    write_summary(out, args, policy, worlds, physics)
+    write_summary(out, args, policy, worlds, physics, revision)
 
 
 def print_progress(start, chunk, active, size, infer_s):

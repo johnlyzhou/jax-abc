@@ -82,7 +82,7 @@ class JaxInferencePolicy:
         are accepted; preprocessing currently transfers pixels through the CPU.
         Prefixes must match the observation's batch shape and use physical units.
         """
-        from eval.common import as_numpy
+        from eval.environments import as_numpy
 
         prefix_length = int(prefix_length)
         if not 0 <= prefix_length <= self.chunk_length:
