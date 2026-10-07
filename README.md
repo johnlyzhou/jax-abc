@@ -268,8 +268,8 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 - **Weight-decay exclusions (2026-10-06):** the reference applies one AdamW
   weight-decay setting without parameter-type exclusions. Here, an Optax mask
   uses the configurable `weight_decay_mask` regex, which defaults to
-  `.*/(bias|scale|gamma|fourier_w)`, excluding biases, NNX normalization scales,
-  LayerScale gamma, and Fourier parameters. Other trainable parameters,
+  `.*/(bias|scale|gamma)`, excluding biases, NNX normalization scales,
+  and LayerScale gamma. Other trainable parameters,
   including kernels, CLS/storage/mask tokens, pooling queries, camera embeddings,
   and [readout tokens](#conditional-dino-readouts), receive decay. An empty regex
   restores decay on all trainable parameters. This replaces the earlier

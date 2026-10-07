@@ -421,7 +421,7 @@ def get_config():
             learning_rate=1e-4,
             lr_warmup_steps=1000,
             weight_decay=0.01,
-            weight_decay_mask=r".*/(bias|scale|gamma|fourier_w)",  # Standard weight decay masking.
+            weight_decay_mask=r".*/(bias|scale|gamma)",  # Standard weight decay masking.
             adam_beta1=0.9,
             adam_beta2=0.95,
             adam_epsilon=1e-8,
