@@ -17,7 +17,7 @@ from ml_collections import ConfigDict
 from eval.abc_policy import DiTActor, DiTInferencePolicy
 from eval.environments import ABCBackend, SimulationEnv, resolve_horizon, rollout_over
 from eval.evaluation import rollout
-from eval_sim import jsonable
+from utils.loggers import jsonable
 
 
 def rollout_world(raw, policy, args, seed):
@@ -40,11 +40,11 @@ def rollout_world(raw, policy, args, seed):
     env = SimulationEnv(
         ABCBackend(raw),
         task=args.task,
-        execute_chunk_dim=args.execute_chunk_dim,
+        execute_length=args.execute_length,
         num_chunks=args.num_chunks,
         timeout_seconds=args.timeout_seconds,
     )
-    actor = DiTActor(batched, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
+    actor = DiTActor(batched, execute_length=args.execute_length, prefix_length=args.prefix_length)
     return rollout(
         actor,
         env,
@@ -150,7 +150,7 @@ class EvaluationTest(unittest.TestCase):
         )
         policy = SimpleNamespace(infer=infer, chunk_length=5, action_dim=1)
         args = SimpleNamespace(
-            task="test", timeout_seconds=None, randomization=None, prefix_length=2, num_chunks=2, execute_chunk_dim=3
+            task="test", timeout_seconds=None, randomization=None, prefix_length=2, num_chunks=2, execute_length=3
         )
         result = rollout_world(env, policy, args, 123)
         self.assertEqual(executed, [2, 3, 4, 12, 13, 14])
@@ -190,7 +190,7 @@ class EvaluationTest(unittest.TestCase):
         )
         policy = SimpleNamespace(chunk_length=5, action_dim=1, infer=lambda *a, **kw: np.ones((5, 1)))
         args = SimpleNamespace(
-            task="test", randomization=None, prefix_length=0, num_chunks=None, timeout_seconds=0.25, execute_chunk_dim=2
+            task="test", randomization=None, prefix_length=0, num_chunks=None, timeout_seconds=0.25, execute_length=2
         )
         result = rollout_world(env, policy, args, 123)
         self.assertEqual(len(executed), 3)

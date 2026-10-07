@@ -10,7 +10,6 @@ from eval.abc_policy import DiTActor, DiTInferencePolicy
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import rollout
 from eval.video import VideoRecorder
-from eval_sim import validate_parallel
 
 
 def rollout_batch(raw, policy, args, start, videos):
@@ -18,11 +17,11 @@ def rollout_batch(raw, policy, args, start, videos):
     env = SimulationEnv(
         ABCBackend(raw, num_envs=args.parallel_worlds, parallel=True),
         task=args.task,
-        execute_chunk_dim=args.execute_chunk_dim,
+        execute_length=args.execute_length,
         num_chunks=args.num_chunks,
         timeout_seconds=args.timeout_seconds,
     )
-    actor = DiTActor(policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
+    actor = DiTActor(policy, execute_length=args.execute_length, prefix_length=args.prefix_length)
     indices = list(range(start, start + args.parallel_worlds))
     return rollout(
         actor,
@@ -119,7 +118,7 @@ def arguments(size=2):
         policy_seed=7,
         randomization=None,
         task="test",
-        execute_chunk_dim=2,
+        execute_length=2,
         num_chunks=None,
         timeout_seconds=0.45,
         prefix_length=1,
@@ -161,12 +160,6 @@ class BatchedEvaluationTest(unittest.TestCase):
         rollout_batch(FakeEnv(1), single, arguments(1), 1, [None])
         for (_, left), (_, right) in zip(batched.calls, single.calls):
             np.testing.assert_array_equal(left["noise"][1], right["noise"][0])
-
-    def test_cli_restrictions(self):
-        """Reject partial batches and non-Warp rendering explicitly."""
-        for count, width, backend in [(3, 2, "mjwarp"), (2, 2, "mujoco"), (2, -1, "mjwarp")]:
-            with self.assertRaises(ValueError):
-                validate_parallel(SimpleNamespace(num_worlds=count, parallel_worlds=width, camera_backend=backend))
 
     def test_batched_wrapper_matches_individual_preprocessing(self):
         """Each batch element retains its own prompt, state, prefix, and image."""

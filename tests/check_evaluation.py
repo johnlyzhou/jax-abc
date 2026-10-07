@@ -19,7 +19,7 @@ class EvaluationInterfaceTest(unittest.TestCase):
     def make_env(self, *, timeout=0.25):
         """Use a one-step success beside a continuing world."""
         return SimulationEnv(
-            ABCBackend(FakeEnv(2), num_envs=2, parallel=True), task="test", execute_chunk_dim=2, timeout_seconds=timeout
+            ABCBackend(FakeEnv(2), num_envs=2, parallel=True), task="test", execute_length=2, timeout_seconds=timeout
         )
 
     def test_termination_truncation_and_frozen_info(self):
@@ -61,7 +61,7 @@ class EvaluationInterfaceTest(unittest.TestCase):
     def test_cohorts_and_actor_reset(self):
         """Batch completion resets actor state and retains every selected seed."""
         policy = FakePolicy()
-        actor = DiTActor(policy, execute_chunk_dim=2, prefix_length=1)
+        actor = DiTActor(policy, execute_length=2, prefix_length=1)
         records = evaluate(
             actor,
             self.make_env(),
@@ -154,7 +154,7 @@ class EvaluationInterfaceTest(unittest.TestCase):
         env = self.make_env()
         callback = object()
         env.on_step = callback
-        actor = DiTActor(FakePolicy(), execute_chunk_dim=2)
+        actor = DiTActor(FakePolicy(), execute_length=2)
         with (
             patch.object(FakePolicy, "infer", side_effect=RuntimeError("policy failure")),
             self.assertRaisesRegex(RuntimeError, "policy failure"),
