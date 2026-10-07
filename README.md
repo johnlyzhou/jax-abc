@@ -167,6 +167,62 @@ scene randomization, and task evaluators. Standard and conditional DINO use the
 same `eval.abc_policy.JaxInferencePolicy` wrapper. Full TrainState files still
 need to be deserialized on the host; model-only exports use less host memory.
 
+The library is organized around one shared rollout loop, following the separation
+of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
+
+- `eval/environments.py`: upstream CPU/MJWarp adapters, task termination and time limits.
+- `eval/actor.py`: per-episode sampling streams and executed-action prefix state.
+- `eval/evaluation.py`: cohort selection, reusable `rollout`/`evaluate`, and metric aggregation.
+- `eval/video.py`: streaming per-world videos and writer cleanup.
+- `eval/reporting.py`: checkpoint/simulator provenance and JSON output.
+- `eval_sim.py`: CLI validation and component construction.
+
+`SimulationEnv` uses Gym-style `reset(seed=[...], options=...) -> (obs, infos)`
+and `step(actions) -> (obs, rewards, terminated, truncated, infos)`. It is a
+chunked vector interface, not a drop-in Gymnasium `Env`: observations always
+have a leading world dimension (including CPU width 1), actions have shape
+`(num_envs, execute_chunk_dim, action_dim)`, and infos are a list of per-world
+dictionaries. `info["episode"]` contains cumulative progress and final task metrics;
+returned rewards are current task scores, not sums across the chunk. Completion
+is checked after every control action, while policy observations are rendered
+only between chunks. Finished observations are zeroed; final scores stay in info.
+No slot automatically resets. The evaluator resets the entire cohort when all
+slots have terminated or timed out.
+
+Library use, with an already loaded `JaxInferencePolicy`:
+
+```python
+from eval.actor import ChunkActor
+from eval.environments import make_env
+from eval.evaluation import EvaluationConfig, aggregate, evaluate
+
+actor = ChunkActor(policy, execute_chunk_dim=15, prefix_length=0, seed=0)
+env = make_env(
+    task="put_plastic_bottles_in_bin",
+    prompt="sim put the plastic bottles in the bin",
+    camera_keys=policy.model_config.camera_keys,
+    parallel_worlds=2,
+)
+config = EvaluationConfig(
+    num_episodes=4,
+    randomization={"bottle_count": 6, "randomize_variants": False, "randomize_scales": False},
+)
+try:
+    episodes = evaluate(env, actor, config)
+    metrics = aggregate(episodes)
+finally:
+    env.close()
+```
+
+Pass `video_dir` and `cameras` to `evaluate` to record videos. Other actors can
+implement `reset(observation, episode_indices)` and
+`__call__(observation, *, active)` and expose their sampling `seed` for reporting.
+The existing CLI options, output fields, task budgets, seed streams, reset
+protocols, and per-mode video cadence are retained by the refactor. Sequential
+records also expose requested seeds and a `diverged=False` field; CPU simulator
+errors continue to propagate. Chunk `steps_s` now includes obtaining the next
+policy observation, as part of the environment step.
+
 Install the task's simulator assets first using the reference repository:
 
 ```bash
@@ -281,6 +337,7 @@ Run the small inference-unit and rollout-alignment checks on CPU:
 ```bash
 JAX_PLATFORMS=cpu python -m scripts.check_eval_sim
 JAX_PLATFORMS=cpu python -m scripts.check_batched_eval
+JAX_PLATFORMS=cpu python -m scripts.check_evaluation
 ```
 
 ## Changelog

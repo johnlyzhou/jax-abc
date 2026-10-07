@@ -1,95 +1,26 @@
-"""CPU-MuJoCo or parallel MJWarp evaluation of JAX ABC checkpoints.
-
-This is synchronous evaluation, not upstream's default asynchronous RTC mode.
-An explicit nonzero prefix reproduces its historical executed-action prefix.
-"""
+"""Run synchronous ABC simulation evaluation on CPU MuJoCo or parallel MJWarp."""
 
 import argparse
-import dataclasses
-import hashlib
-import importlib.metadata
 import json
 import math
 import os
-import time
 from pathlib import Path
 
-import numpy as np
+from eval.actor import ChunkActor
+from eval.environments import make_env
+from eval.evaluation import EvaluationConfig, evaluate
+from eval.reporting import write_summary
 
-from eval.abc_tasks import resolve_horizon
-from eval.batched import rollout_batched_worlds, validate_parallel
-from eval.common import jsonable, policy_rng, resolved_physics, rollout_over, video_frame
 
-
-def rollout_world(env, policy, args, seed, rng, video=None):
-    """Run one randomized world with the upstream synchronous action alignment."""
-    env.forget_arm_state()
-    obs = env.reset(
-        seed=seed, options={"randomization": json.loads(args.randomization)} if args.randomization else None
-    )
-    control_dt = float(env.env.model.opt.timestep) * env.env._control_decimation
-    horizon = resolve_horizon(
-        args.task,
-        control_dt,
-        args.execute_chunk_dim,
-        num_chunks=args.num_chunks,
-        timeout_seconds=args.timeout_seconds,
-    )
-    print(f"world_seed={seed} horizon={horizon.max_steps * control_dt:.3f}s ({horizon.source})", flush=True)
-    prefix = np.tile(np.asarray(obs["state"], np.float32), (args.prefix_length, 1))
-    result = env.evaluate()
-    max_reward = float(result.get("reward", 0))
-    steps, metrics = 0, []
-    if video is not None:
-        video.append_data(video_frame(obs["images"], policy.model_config.camera_keys))
-    for chunk in range(horizon.max_chunks):
-        start = time.perf_counter()
-        actions = policy.infer(
-            obs,
-            noise=rng.standard_normal((policy.chunk_length, policy.action_dim), dtype=np.float32),
-            action_prefix=prefix if args.prefix_length else None,
-            prefix_length=args.prefix_length,
-        )
-        infer_s = time.perf_counter() - start
-        executed = actions[args.prefix_length : args.prefix_length + args.execute_chunk_dim]
-        start = time.perf_counter()
-        for action in executed[: horizon.max_steps - steps]:
-            env.step_one(action)
-            steps += 1
-            result = env.evaluate()
-            max_reward = max(max_reward, float(result.get("reward", 0)))
-            if video is not None and steps % args.video_every_n_actions == 0:
-                video.append_data(video_frame(env.render_cameras(), policy.model_config.camera_keys))
-            if rollout_over(result):
-                break
-        metrics.append(
-            {
-                "chunk": chunk,
-                "infer_s": infer_s,
-                "steps_s": time.perf_counter() - start,
-                "reward": float(result.get("reward", 0)),
-            }
-        )
-        print(f"chunk={chunk} steps={steps} infer_s={infer_s:.3f} reward={result.get('reward', 0)}", flush=True)
-        if rollout_over(result) or steps >= horizon.max_steps:
-            break
-        if chunk + 1 < horizon.max_chunks:
-            obs = env.obs()
-            if args.prefix_length:
-                prefix = executed[-args.prefix_length :]
-    return {
-        "world_seed": seed,
-        "success": bool(result["ever_success"]),
-        "final_success": bool(result["success"]),
-        "reward": float(result.get("reward", 0)),
-        "max_reward": max_reward,
-        "steps": steps,
-        "simulated_seconds": steps * control_dt,
-        "horizon": dataclasses.asdict(horizon),
-        "chunk_metrics": metrics,
-        "final_task_eval": result,
-        "randomization": env.randomization,
-    }
+def validate_parallel(args):
+    """Reject incompatible batching settings before loading a checkpoint."""
+    if args.parallel_worlds < 0:
+        raise ValueError("parallel_worlds must be nonnegative")
+    if args.parallel_worlds:
+        if args.num_worlds % args.parallel_worlds:
+            raise ValueError("num_worlds must be a multiple of parallel_worlds")
+        if args.camera_backend != "mjwarp":
+            raise ValueError("parallel_worlds requires --camera-backend mjwarp")
 
 
 def parser():
@@ -160,8 +91,7 @@ def main():
     os.environ.setdefault("MUJOCO_GL", "egl")
     os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
     import abc_sim
-    import jax
-    from abc_minimal.sim_env import SimTaskEnv, task_prompt
+    from abc_minimal.sim_env import task_prompt
 
     from eval.abc_policy import JaxInferencePolicy
 
@@ -173,101 +103,49 @@ def main():
         diffusion_steps=args.diffusion_steps,
         seed=args.policy_seed,
     )
-    if args.prefix_length > args.execute_chunk_dim or args.prefix_length + args.execute_chunk_dim > policy.chunk_length:
-        raise ValueError("Require prefix_length <= execute_chunk_dim and their sum <= chunk_length")
-    if args.prefix_length and args.prefix_length >= policy.trained_max_prefix:
-        raise ValueError("prefix_length exceeds the checkpoint's exclusive training bound")
+    actor = ChunkActor(
+        policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length, seed=args.policy_seed
+    )
     spec = abc_sim.get_task_spec(args.task)
     args.task = spec.name
     args.prompt = args.prompt or policy.sim_prompt_map.get(spec.name) or task_prompt(spec.name)
     print(f"task={args.task} prompt={args.prompt!r} protocol=synchronous prefix={args.prefix_length}", flush=True)
-    if args.parallel_worlds:
-        env = abc_sim.make_batched_env(
-            args.task,
-            num_worlds=args.parallel_worlds,
-            prompt=args.prompt,
-            camera_height=args.camera_height,
-            camera_width=args.camera_width,
-            camera_gpu_id=0,
-        )
-    else:
-        env = SimTaskEnv(
-            task=args.task,
-            height=args.camera_height,
-            width=args.camera_width,
-            camera_keys=tuple(policy.model_config.camera_keys),
-            prompt=args.prompt,
-            camera_backend=args.camera_backend,
-            gpu_id=0,
-        )
-    worlds = []
+    config = EvaluationConfig(
+        num_episodes=args.num_worlds,
+        seed=args.seed,
+        randomization=json.loads(args.randomization) if args.randomization else None,
+        video_every_n_actions=args.video_every_n_actions,
+    )
+    env = make_env(
+        task=args.task,
+        prompt=args.prompt,
+        camera_keys=policy.model_config.camera_keys,
+        parallel_worlds=args.parallel_worlds,
+        camera_backend=args.camera_backend,
+        height=args.camera_height,
+        width=args.camera_width,
+        execute_chunk_dim=args.execute_chunk_dim,
+        num_chunks=args.num_chunks,
+        timeout_seconds=args.timeout_seconds,
+    )
     try:
-        if args.parallel_worlds:
-            worlds = rollout_batched_worlds(env, policy, args, out)
-        else:
-            for index in range(args.num_worlds):
-                writer = None
-                try:
-                    if args.save_video:
-                        import imageio.v2 as imageio
-
-                        writer = imageio.get_writer(
-                            str(out / f"world_{index:03d}.mp4"), fps=30 / args.video_every_n_actions, macro_block_size=1
-                        )
-                    world = rollout_world(
-                        env, policy, args, args.seed + index, policy_rng(args.policy_seed, index), writer
-                    )
-                    world["world_index"] = index
-                    world["policy_seed"] = [args.policy_seed, index]
-                    world["video_path"] = str(out / f"world_{index:03d}.mp4") if args.save_video else None
-                    worlds.append(world)
-                finally:
-                    if writer is not None:
-                        writer.close()
-        physics = resolved_physics(env, parallel=bool(args.parallel_worlds))
+        worlds = evaluate(
+            env,
+            actor,
+            config,
+            video_dir=out if args.save_video else None,
+            cameras=policy.model_config.camera_keys,
+            progress=print_progress,
+        )
+        physics = env.physics
     finally:
         env.close()
-    distribution = importlib.metadata.distribution("abc-minimal")
-    # Hash simulator sources as well as recording package provenance (local edits included).
-    digest = hashlib.sha256()
-    root = Path(abc_sim.__file__).parent
-    for path in sorted(root.rglob("*")):
-        if path.suffix in (".py", ".xml", ".json"):
-            digest.update(str(path.relative_to(root)).encode())
-            digest.update(path.read_bytes())
-    summary = {
-        "format": "jax_abc_sim_eval/v1",
-        "protocol": "synchronous",
-        "arm_reset": "upstream_batch_reset" if args.parallel_worlds else "home_each_trial",
-        "policy_noise": "per_world_seed_v1",
-        "checkpoint": str(Path(args.checkpoint).resolve()),
-        "source_step": policy.source_step,
-        "model_config": policy.model_config.to_dict(),
-        "norm_stats_path": str(policy.norm_stats_path),
-        "norm_stats_sha256": hashlib.sha256(policy.norm_stats_path.read_bytes()).hexdigest(),
-        "task": args.task,
-        "prompt": args.prompt,
-        "config": vars(args),
-        "resolved_device": str(jax.devices()[0]),
-        "resolved_physics": physics,
-        "resolved_horizon": worlds[0]["horizon"],
-        "abc_version": distribution.version,
-        "abc_direct_url": distribution.read_text("direct_url.json"),
-        "abc_sim_source_sha256": digest.hexdigest(),
-        "num_worlds": len(worlds),
-        "num_success": sum(w["success"] for w in worlds),
-        "success_rate": float(np.mean([w["success"] for w in worlds])),
-        "mean_reward": float(np.mean([w["reward"] for w in worlds])),
-        "mean_max_progress": float(np.mean([w["max_reward"] for w in worlds])),
-        "worlds": worlds,
-    }
-    counts = [w["final_task_eval"].get("max_bottles_in_bin_so_far") for w in worlds]
-    if all(count is not None for count in counts):
-        summary["mean_max_bottles_in_bin"] = float(np.mean(counts))
-    temporary = out / "summary.json.tmp"
-    temporary.write_text(json.dumps(summary, default=jsonable, indent=2) + "\n")
-    temporary.replace(out / "summary.json")
-    print(f"success_rate={summary['success_rate']}; wrote {out / 'summary.json'}", flush=True)
+    write_summary(out, args, policy, worlds, physics)
+
+
+def print_progress(start, chunk, active, size, infer_s):
+    """Keep console output outside the reusable evaluator."""
+    print(f"batch={start} chunk={chunk} active={active}/{size} infer_s={infer_s:.3f}", flush=True)
 
 
 if __name__ == "__main__":

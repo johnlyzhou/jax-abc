@@ -16,7 +16,38 @@ from ml_collections import ConfigDict
 
 from eval.abc_policy import JaxInferencePolicy
 from eval.abc_tasks import resolve_horizon
-from eval_sim import jsonable, rollout_over, rollout_world
+from eval.actor import ChunkActor
+from eval.common import jsonable, rollout_over
+from eval.environments import ABCBackend, SimulationEnv
+from eval.evaluation import rollout
+
+
+def rollout_world(raw, policy, args, seed):
+    """Drive the shared evaluator through the CPU adapter using scalar test policies."""
+
+    def infer(obs, **kwargs):
+        scalar = {
+            "state": obs["state"][0],
+            "images": {k: v[0] for k, v in obs["images"].items()},
+            "prompt": obs["prompt"][0],
+        }
+        kwargs["noise"] = kwargs["noise"][0]
+        if kwargs["action_prefix"] is not None:
+            kwargs["action_prefix"] = kwargs["action_prefix"][0]
+        return policy.infer(scalar, **kwargs)[None]
+
+    batched = SimpleNamespace(
+        infer=infer, chunk_length=policy.chunk_length, action_dim=policy.action_dim, trained_max_prefix=8
+    )
+    env = SimulationEnv(
+        ABCBackend(raw),
+        task=args.task,
+        execute_chunk_dim=args.execute_chunk_dim,
+        num_chunks=args.num_chunks,
+        timeout_seconds=args.timeout_seconds,
+    )
+    actor = ChunkActor(batched, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
+    return rollout(env, actor, seeds=[seed], episode_indices=[0])[0]
 
 
 class EvaluationTest(unittest.TestCase):
@@ -119,7 +150,7 @@ class EvaluationTest(unittest.TestCase):
         args = SimpleNamespace(
             task="test", timeout_seconds=None, randomization=None, prefix_length=2, num_chunks=2, execute_chunk_dim=3
         )
-        result = rollout_world(env, policy, args, 123, np.random.default_rng(0))
+        result = rollout_world(env, policy, args, 123)
         self.assertEqual(executed, [2, 3, 4, 12, 13, 14])
         np.testing.assert_array_equal(calls[0]["action_prefix"], [[10], [10]])
         np.testing.assert_array_equal(calls[1]["action_prefix"], [[3], [4]])
@@ -159,7 +190,7 @@ class EvaluationTest(unittest.TestCase):
         args = SimpleNamespace(
             task="test", randomization=None, prefix_length=0, num_chunks=None, timeout_seconds=0.25, execute_chunk_dim=2
         )
-        result = rollout_world(env, policy, args, 123, np.random.default_rng(0))
+        result = rollout_world(env, policy, args, 123)
         self.assertEqual(len(executed), 3)
         self.assertEqual(len(result["chunk_metrics"]), 2)
         self.assertAlmostEqual(result["simulated_seconds"], 0.3)

@@ -7,7 +7,33 @@ import numpy as np
 from ml_collections import ConfigDict
 
 from eval.abc_policy import JaxInferencePolicy
-from eval.batched import rollout_batch, validate_parallel
+from eval.actor import ChunkActor
+from eval.environments import ABCBackend, SimulationEnv
+from eval.evaluation import rollout
+from eval.video import VideoRecorder
+from eval_sim import validate_parallel
+
+
+def rollout_batch(raw, policy, args, start, videos):
+    """Exercise the public components with a fake upstream batch."""
+    env = SimulationEnv(
+        ABCBackend(raw, num_envs=args.parallel_worlds, parallel=True),
+        task=args.task,
+        execute_chunk_dim=args.execute_chunk_dim,
+        num_chunks=args.num_chunks,
+        timeout_seconds=args.timeout_seconds,
+    )
+    actor = ChunkActor(
+        policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length, seed=args.policy_seed
+    )
+    indices = list(range(start, start + args.parallel_worlds))
+    return rollout(
+        env,
+        actor,
+        seeds=[args.seed + i for i in indices],
+        episode_indices=indices,
+        recorder=VideoRecorder(videos, policy.model_config.camera_keys, every_n_actions=args.video_every_n_actions),
+    )
 
 
 class FakeEnv:
@@ -72,7 +98,7 @@ class FakeEnv:
 class FakePolicy:
     """Record calls and emit fixed actions so rollout bookkeeping is observable."""
 
-    chunk_length, action_dim = 4, 1
+    chunk_length, action_dim, trained_max_prefix = 4, 1, 3
     model_config = SimpleNamespace(camera_keys=("top",))
 
     def __init__(self):
