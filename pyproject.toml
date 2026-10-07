@@ -31,7 +31,7 @@ dev = ["ruff"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["agents*", "networks*", "datasets*", "utils*"]
+include = ["agents*", "networks*", "datasets*", "utils*", "envs*"]
 
 [tool.ruff]
 extend-exclude = ["*.ipynb"]

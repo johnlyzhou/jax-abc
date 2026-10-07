@@ -209,8 +209,25 @@ positions in each prediction. This differs from RTC's upcoming-action prefix
 and is recorded as a synchronous protocol. The wrapper also exposes prefix
 conditioning directly for future RTC integration.
 
-For task evaluation, use the full `--num-chunks 236` horizon and at least
-`--num-worlds 50`, with fixed seeds and protocol across checkpoints. Short smoke
+Task-specific time budgets live in `envs/abc_tasks.py`. With neither horizon
+flag supplied, bottles use 120 simulated seconds and dish rack uses 180 seconds,
+following the paper's Appendix G, Table 3. The bottles budget is also mapped to
+the put-bottles scene. Mugs and unlisted tasks retain the reference's 236-chunk
+fallback (120.36 seconds at 15 actions/chunk and 0.034 seconds/action); their
+paper timeout is explicitly marked unspecified. This imports time budgets,
+not a complete paper simulation protocol.
+
+`--num-chunks N` overrides the task budget, preserving short smoke commands.
+Alternatively, `--timeout-seconds S` sets a simulated-time budget; the two flags
+are mutually exclusive. Seconds are converted using the live environment's
+control timestep after reset, excluding reset settling and inference time.
+The runner stops within the final chunk, rounding up to the next action
+boundary (less than one action of overshoot). Each world records its resolved
+horizon, source, and actual simulated duration; the summary also records the
+resolved horizon.
+
+For task evaluation, use at least `--num-worlds 50`, with fixed seeds and
+protocol across checkpoints. Short smoke
 runs only check integration. `summary.json` includes strict `success_rate`,
 final `mean_reward`, `mean_max_progress`, per-world task metadata and timings,
 resolved physics, checkpoint configuration, and normalization provenance.
@@ -248,6 +265,11 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
   through the frozen blocks. Freezing is disabled by default.
 
 ### Intentional changes from the reference
+
+- **Task timeouts (2026-10-06):** use the paper's 120-second bottles and
+  180-second dish-rack budgets by default. Mugs and unlisted tasks retain the
+  reference's 236-chunk fallback. Explicit chunk or seconds overrides take
+  precedence; seconds budgets can truncate the final action chunk.
 
 - **Global masked loss (2026-10-01):** normalize by valid action counts across
   all GPUs and accumulation microbatches. Torch DDP averages locally normalized
