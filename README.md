@@ -39,14 +39,14 @@ to reuse compilations across runs.
 Inspect source sizes before downloading:
 
 ```bash
-python scripts/inventory_real_data.py --output cache/real_inventory.json
+python tests/inventory_real_data.py --output cache/real_inventory.json
 ```
 
 Prepare a bounded, resumable subset using the reference MCAP exporter and
 normalization statistics:
 
 ```bash
-python -m scripts.prepare_real_subset \
+python -m tests.prepare_real_subset \
     --inventory cache/real_inventory.json \
     --tasks put_the_plastic_bottles_in_the_bin throw_the_plastic_bottles_in_the_bin \
         load_the_plates_into_the_dish_rack turn_the_mug_right_side_up \
