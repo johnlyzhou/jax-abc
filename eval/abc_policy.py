@@ -175,6 +175,7 @@ class DiTActor:
     def __init__(self, policy: DiTInferencePolicy, *, execute_length: int = 15, prefix_length: int = 0) -> None:
         """Configure action slicing and prefix carry for evaluation."""
         assert prefix_length == 0 or prefix_length < policy.max_prefix_length, "Prefix length exceeds training range."
+        assert prefix_length <= execute_length, "Prefix length exceeds executed chunk length."
         self.policy, self.execute_length = policy, execute_length
         self.prefix_length = prefix_length
 
