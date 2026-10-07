@@ -396,7 +396,9 @@ def save_latest_trainstate(train_state: TrainState, save_dir: str):
 
 def restore_trainstate(train_state: TrainState, restore_path: str, restore_epoch: int):
     """Restore the full training state, including step count, optimizer state, and EMA params if applicable."""
-    checkpoint, checkpoint_path = load_checkpoint(restore_path, f"checkpoint_{restore_epoch}.pkl")
+    # Load checkpoint on CPU for sharded runs, otherwise JAX will load the full optimizer on 1 default device and OOM.
+    with jax.default_device(jax.local_devices(backend="cpu")[0]):
+        checkpoint, checkpoint_path = load_checkpoint(restore_path, f"checkpoint_{restore_epoch}.pkl")
     train_state_dict = dict(
         step=int(checkpoint["step"]),
         state=flax.serialization.from_state_dict(train_state.state, checkpoint["state"]),
