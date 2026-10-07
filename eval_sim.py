@@ -1,4 +1,4 @@
-"""Sequential CPU-MuJoCo evaluation of JAX ABC checkpoints.
+"""CPU-MuJoCo or parallel MJWarp evaluation of JAX ABC checkpoints.
 
 This is synchronous evaluation, not upstream's default asynchronous RTC mode.
 An explicit nonzero prefix reproduces its historical executed-action prefix.
@@ -16,17 +16,9 @@ from pathlib import Path
 
 import numpy as np
 
-from envs.abc_tasks import resolve_horizon
-
-
-def rollout_over(result):
-    """Maintenance tasks finish on failure; other tasks finish on success."""
-    return bool(result["ever_failed"] if "ever_failed" in result else result["ever_success"])
-
-
-def video_frame(images, cameras):
-    """Join CHW camera images horizontally for a rollout video."""
-    return np.concatenate([np.asarray(images[c]).transpose(1, 2, 0) for c in cameras], axis=1)
+from eval.abc_tasks import resolve_horizon
+from eval.batched import rollout_batched_worlds, validate_parallel
+from eval.common import jsonable, policy_rng, resolved_physics, rollout_over, video_frame
 
 
 def rollout_world(env, policy, args, seed, rng, video=None):
@@ -100,19 +92,6 @@ def rollout_world(env, policy, args, seed, rng, video=None):
     }
 
 
-def jsonable(value):
-    """Convert simulator NumPy metadata for JSON output."""
-    if dataclasses.is_dataclass(value):
-        return dataclasses.asdict(value)
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, Path):
-        return str(value)
-    raise TypeError(f"Cannot serialize {type(value)}")
-
-
 def parser():
     """Build the local evaluation CLI."""
     p = argparse.ArgumentParser(description=__doc__)
@@ -122,6 +101,12 @@ def parser():
     p.add_argument("--norm-stats-path")
     p.add_argument("--output-dir", required=True)
     p.add_argument("--num-worlds", type=int, default=5)
+    p.add_argument(
+        "--parallel-worlds",
+        type=int,
+        default=0,
+        help="MJWarp batch width; 0 uses sequential CPU physics. Must divide num-worlds.",
+    )
     horizon = p.add_mutually_exclusive_group()
     horizon.add_argument("--num-chunks", type=int, help="Override the task timeout with an action-chunk budget")
     horizon.add_argument("--timeout-seconds", type=float, help="Override the task timeout in simulated seconds")
@@ -159,6 +144,7 @@ def main():
     ):
         if getattr(args, name) <= 0:
             raise ValueError(f"{name} must be positive")
+    validate_parallel(args)
     if args.num_chunks is not None and args.num_chunks <= 0:
         raise ValueError("num_chunks must be positive")
     if args.timeout_seconds is not None and (not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0):
@@ -177,7 +163,7 @@ def main():
     import jax
     from abc_minimal.sim_env import SimTaskEnv, task_prompt
 
-    from envs.abc_policy import JaxInferencePolicy
+    from eval.abc_policy import JaxInferencePolicy
 
     policy = JaxInferencePolicy(
         args.checkpoint,
@@ -195,41 +181,50 @@ def main():
     args.task = spec.name
     args.prompt = args.prompt or policy.sim_prompt_map.get(spec.name) or task_prompt(spec.name)
     print(f"task={args.task} prompt={args.prompt!r} protocol=synchronous prefix={args.prefix_length}", flush=True)
-    env = SimTaskEnv(
-        task=args.task,
-        height=args.camera_height,
-        width=args.camera_width,
-        camera_keys=tuple(policy.model_config.camera_keys),
-        prompt=args.prompt,
-        camera_backend=args.camera_backend,
-        gpu_id=0,
-    )
+    if args.parallel_worlds:
+        env = abc_sim.make_batched_env(
+            args.task,
+            num_worlds=args.parallel_worlds,
+            prompt=args.prompt,
+            camera_height=args.camera_height,
+            camera_width=args.camera_width,
+            camera_gpu_id=0,
+        )
+    else:
+        env = SimTaskEnv(
+            task=args.task,
+            height=args.camera_height,
+            width=args.camera_width,
+            camera_keys=tuple(policy.model_config.camera_keys),
+            prompt=args.prompt,
+            camera_backend=args.camera_backend,
+            gpu_id=0,
+        )
     worlds = []
-    rng = np.random.default_rng(args.policy_seed)
     try:
-        for index in range(args.num_worlds):
-            writer = None
-            try:
-                if args.save_video:
-                    import imageio.v2 as imageio
+        if args.parallel_worlds:
+            worlds = rollout_batched_worlds(env, policy, args, out)
+        else:
+            for index in range(args.num_worlds):
+                writer = None
+                try:
+                    if args.save_video:
+                        import imageio.v2 as imageio
 
-                    writer = imageio.get_writer(
-                        str(out / f"world_{index:03d}.mp4"), fps=30 / args.video_every_n_actions, macro_block_size=1
+                        writer = imageio.get_writer(
+                            str(out / f"world_{index:03d}.mp4"), fps=30 / args.video_every_n_actions, macro_block_size=1
+                        )
+                    world = rollout_world(
+                        env, policy, args, args.seed + index, policy_rng(args.policy_seed, index), writer
                     )
-                world = rollout_world(env, policy, args, args.seed + index, rng, writer)
-                world["world_index"] = index
-                world["video_path"] = str(out / f"world_{index:03d}.mp4") if args.save_video else None
-                worlds.append(world)
-            finally:
-                if writer is not None:
-                    writer.close()
-        model = env.env.model
-        physics = {
-            "backend": "cpu_mujoco",
-            "physics_dt": float(model.opt.timestep),
-            "control_decimation": env.env._control_decimation,
-            "control_hz": 1 / (float(model.opt.timestep) * env.env._control_decimation),
-        }
+                    world["world_index"] = index
+                    world["policy_seed"] = [args.policy_seed, index]
+                    world["video_path"] = str(out / f"world_{index:03d}.mp4") if args.save_video else None
+                    worlds.append(world)
+                finally:
+                    if writer is not None:
+                        writer.close()
+        physics = resolved_physics(env, parallel=bool(args.parallel_worlds))
     finally:
         env.close()
     distribution = importlib.metadata.distribution("abc-minimal")
@@ -243,7 +238,8 @@ def main():
     summary = {
         "format": "jax_abc_sim_eval/v1",
         "protocol": "synchronous",
-        "arm_reset": "home_each_trial",
+        "arm_reset": "upstream_batch_reset" if args.parallel_worlds else "home_each_trial",
+        "policy_noise": "per_world_seed_v1",
         "checkpoint": str(Path(args.checkpoint).resolve()),
         "source_step": policy.source_step,
         "model_config": policy.model_config.to_dict(),

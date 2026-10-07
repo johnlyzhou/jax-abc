@@ -164,7 +164,7 @@ or full TrainState checkpoints (`checkpoint_*.pkl`) using the installed ABC
 simulator. It restores model state without constructing an optimizer, uses the
 local CLIP text encoder, and reuses ABC's image preprocessing, normalization,
 scene randomization, and task evaluators. Standard and conditional DINO use the
-same `envs.abc_policy.JaxInferencePolicy` wrapper. Full TrainState files still
+same `eval.abc_policy.JaxInferencePolicy` wrapper. Full TrainState files still
 need to be deserialized on the host; model-only exports use less host memory.
 
 Install the task's simulator assets first using the reference repository:
@@ -197,11 +197,13 @@ Regular local training checkpoints do not currently save a prompt map, so pass
 `--prompt` for them. Task-generated prompts can still change during an episode,
 as in upstream evaluation.
 
-Physics is sequential CPU MuJoCo. Rendering defaults to MJWarp; use
+By default physics is sequential CPU MuJoCo. Rendering defaults to MJWarp; use
 `--camera-backend mujoco` for the MuJoCo renderer. Select GPUs through
-`CUDA_VISIBLE_DEVICES`; the runner uses visible device 0. There is no batched
-physics or asynchronous RTC in this runner. It uses 10 flow steps, predicts 30
-actions, and executes 15 before observing again. The default prefix length is
+`CUDA_VISIBLE_DEVICES`; the runner uses visible device 0. Set `--parallel-worlds N`
+to step N worlds together with MJWarp physics and one batched JAX inference call.
+The total `--num-worlds` must be divisible by N and rendering must use MJWarp.
+Both modes are synchronous; asynchronous RTC is not implemented. Inference uses
+10 flow steps, predicts 30 actions, and executes 15 before observing again. The default prefix length is
 zero, matching upstream `--no-rtc`. An explicit `--prefix-length 5` reproduces
 upstream's historical synchronous executed-action prefix: initialize it from
 the robot state, then use the last five executed actions and skip the prefix
@@ -209,7 +211,7 @@ positions in each prediction. This differs from RTC's upcoming-action prefix
 and is recorded as a synchronous protocol. The wrapper also exposes prefix
 conditioning directly for future RTC integration.
 
-Task-specific time budgets live in `envs/abc_tasks.py`. With neither horizon
+Task-specific time budgets live in `eval/abc_tasks.py`. With neither horizon
 flag supplied, bottles use 120 simulated seconds and dish rack uses 180 seconds,
 following the paper's Appendix G, Table 3. The bottles budget is also mapped to
 the put-bottles scene. Mugs and unlisted tasks retain the reference's 236-chunk
@@ -233,14 +235,52 @@ final `mean_reward`, `mean_max_progress`, per-world task metadata and timings,
 resolved physics, checkpoint configuration, and normalization provenance.
 Videos are subsampled with `--video-every-n-actions` (default 15); playback is
 approximately real time. Output folders with existing results are rejected.
-Each trial resets the robot to its home pose, avoiding upstream's carried-pose
+Sequential trials reset the robot to its home pose, avoiding upstream's carried-pose
 dependency between trials; summaries record `arm_reset=home_each_trial`.
-Scene randomization failures propagate instead of silently changing seeds.
+Sequential randomization failures propagate. The batched environment follows
+upstream's retry behavior: an unplaceable seed can be retried at seed + 100,000.
+Batched records include both requested and actual scene seeds.
+
+Parallel worlds share one compiled scene model. Pin counts, object variants,
+and scales with `--randomization`; poses and colors may still vary. For example:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
+  python eval_sim.py \
+    --checkpoint /path/to/checkpoint.pkl \
+    --task put_plastic_bottles_in_bin \
+    --prompt "sim put the plastic bottles in the bin" \
+    --num-worlds 4 --parallel-worlds 2 --num-chunks 2 --save-video \
+    --randomization '{"bottle_count": 6, "randomize_variants": false, "randomize_scales": false}' \
+    --output-dir outputs/sim_parallel_smoke
+```
+
+The upstream environment rejects batches with incompatible geometry, per-step
+task runtimes (including conveyor, ball tray, and multi-drawer search), or
+unsupported evaluators. Pinning settings is task-specific; see ABC's batched
+evaluation documentation. Do not mix sequential and batched success rates:
+MJWarp physics differs from CPU MuJoCo and is not strictly seed-reproducible.
+Summaries identify the physics backend and batch width. Batched initialization
+uses upstream reset behavior and records `arm_reset=upstream_batch_reset`.
+
+Task timeouts, optional action prefixes, per-world videos, and progress metrics
+work in both modes. Once a world finishes, its result and video stop updating;
+it continues stepping internally until the rest of its batch finishes. Diverged
+worlds are marked failed and their observations are masked before later policy
+calls. Chunk timings in batched records describe the entire batch. Camera pixels
+currently pass through CPU preprocessing before JAX inference; this favors
+matching the existing preprocessing over eliminating host transfers.
+
+Policy noise now uses a separate stream seeded by `[policy_seed, world_index]`
+in both modes. This removes dependence on earlier trials' lengths and batch
+width. Summaries record `policy_noise=per_world_seed_v1`; older local evaluations
+used a shared stream across sequential trials, so their later-trial noise differs.
 
 Run the small inference-unit and rollout-alignment checks on CPU:
 
 ```bash
 JAX_PLATFORMS=cpu python -m scripts.check_eval_sim
+JAX_PLATFORMS=cpu python -m scripts.check_batched_eval
 ```
 
 ## Changelog
@@ -265,6 +305,10 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
   through the frozen blocks. Freezing is disabled by default.
 
 ### Intentional changes from the reference
+
+- **Evaluation noise streams (2026-10-06):** sequential and parallel trials use
+  separate streams keyed by policy seed and world index. Unlike the reference
+  sequential loop, early completion cannot change later trials' policy noise.
 
 - **Task timeouts (2026-10-06):** use the paper's 120-second bottles and
   180-second dish-rack budgets by default. Mugs and unlisted tasks retain the

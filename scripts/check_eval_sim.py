@@ -14,8 +14,8 @@ import numpy as np
 from flax import nnx
 from ml_collections import ConfigDict
 
-from envs.abc_policy import JaxInferencePolicy
-from envs.abc_tasks import resolve_horizon
+from eval.abc_policy import JaxInferencePolicy
+from eval.abc_tasks import resolve_horizon
 from eval_sim import jsonable, rollout_over, rollout_world
 
 
@@ -53,8 +53,8 @@ class EvaluationTest(unittest.TestCase):
             (path / "norm_stats.json").write_text(json.dumps(stats))
             embedder = SimpleNamespace(encode=lambda prompts: np.zeros((1, 512), np.float32))
             with (
-                patch("envs.abc_policy.DiTPolicy", TinyPolicy),
-                patch("envs.abc_policy.CLIPTextEmbedder", return_value=embedder),
+                patch("eval.abc_policy.DiTPolicy", TinyPolicy),
+                patch("eval.abc_policy.CLIPTextEmbedder", return_value=embedder),
             ):
                 policy = JaxInferencePolicy(path / "model.pkl")
                 actions = policy.infer(

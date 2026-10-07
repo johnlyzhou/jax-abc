@@ -11,6 +11,7 @@ from abc_minimal.preprocess import (
     normalize,
     preset_for_backbone,
     resize_pad_normalize,
+    resize_pad_normalize_batch,
     unnormalize,
 )
 from flax import nnx
@@ -23,7 +24,7 @@ from utils.train_state import restore_model_state
 
 
 class JaxInferencePolicy:
-    """Single-world inference with raw CHW images and physical-unit actions."""
+    """Single or batched inference with raw CHW images and physical-unit actions."""
 
     def __init__(
         self,
@@ -74,49 +75,76 @@ class JaxInferencePolicy:
         self.rng = np.random.default_rng(seed)
 
     def infer(self, obs, noise=None, action_prefix=None, prefix_length=0):
-        """Return a physical-unit (chunk_length, action_dim) NumPy action chunk.
+        """Return physical-unit actions, shaped (T, A) or (B, T, A).
 
-        Prefix actions use physical units. They can be provided as a short
-        prefix or a full chunk; only the first prefix_length positions matter.
+        Batched observations contain states (B, S), images (B, C, H, W), and
+        either one prompt or a prompt per world. NumPy and Torch CUDA images
+        are accepted; preprocessing currently transfers pixels through the CPU.
+        Prefixes must match the observation's batch shape and use physical units.
         """
+        from eval.common import as_numpy
+
         prefix_length = int(prefix_length)
         if not 0 <= prefix_length <= self.chunk_length:
             raise ValueError("prefix_length must be between zero and chunk_length")
         if prefix_length and prefix_length >= self.trained_max_prefix:
             raise ValueError("prefix_length exceeds the checkpoint's exclusive training bound")
-        state = np.asarray(obs["state"], dtype=np.float32)
-        if state.shape != (self.model_config.state_dim,):
-            raise ValueError(f"Expected single-world state shape {(self.model_config.state_dim,)}, got {state.shape}")
+        state = as_numpy(obs["state"]).astype(np.float32)
+        batched = state.ndim == 2
+        if state.ndim not in (1, 2) or state.shape[-1] != self.model_config.state_dim or not np.isfinite(state).all():
+            raise ValueError("Expected finite state shaped (state_dim,) or (batch, state_dim)")
+        states = state if batched else state[None]
+        size = len(states)
+        if size == 0:
+            raise ValueError("Observation batch must be nonempty")
+        prompt = obs["prompt"]
+        prompts = [prompt] * size if isinstance(prompt, str) else list(prompt)
+        if len(prompts) != size or any(not isinstance(p, str) for p in prompts):
+            raise ValueError("Expected one prompt string per world")
+        images = {}
+        for camera in self.model_config.camera_keys:
+            raw = as_numpy(obs["images"][camera])
+            if batched:
+                if raw.ndim != 4 or raw.shape[:2] != (size, 3):
+                    raise ValueError(f"Expected {camera} images shaped (batch, 3, height, width)")
+                images[camera] = resize_pad_normalize_batch(raw, preset=self.norm_preset).numpy().transpose(0, 2, 3, 1)
+            else:
+                if raw.ndim != 3 or raw.shape[0] != 3:
+                    raise ValueError(f"Expected {camera} image shaped (3, height, width)")
+                images[camera] = resize_pad_normalize(raw, preset=self.norm_preset).numpy().transpose(1, 2, 0)[None]
         batch = {
-            "state": normalize(state, self.norm_stats["state"])[None],
-            "images": {
-                camera: resize_pad_normalize(obs["images"][camera], preset=self.norm_preset)
-                .numpy()
-                .transpose(1, 2, 0)[None]
-                for camera in self.model_config.camera_keys
-            },
-            "task_vec_clip": self.embedder.encode([obs["prompt"]]),
+            "state": normalize(states, self.norm_stats["state"]),
+            "images": images,
+            "task_vec_clip": self.embedder.encode(prompts),
         }
-        shape = (self.chunk_length, self.action_dim)
-        noise = self.rng.standard_normal(shape, dtype=np.float32) if noise is None else np.asarray(noise, np.float32)
+        action_shape = (self.chunk_length, self.action_dim)
+        shape = (size, *action_shape) if batched else action_shape
+        noise = (
+            self.rng.standard_normal(shape, dtype=np.float32) if noise is None else as_numpy(noise).astype(np.float32)
+        )
         if noise.shape != shape or not np.isfinite(noise).all():
             raise ValueError(f"noise must be finite with shape {shape}")
+        noise_batch = noise if batched else noise[None]
         if prefix_length:
-            prefix = np.asarray(action_prefix, dtype=np.float32)
-            if prefix.shape not in ((prefix_length, self.action_dim), shape) or not np.isfinite(prefix).all():
-                raise ValueError("A finite action_prefix with prefix_length rows (or a full chunk) is required")
-            padded = np.zeros(shape, dtype=np.float32)
-            padded[:prefix_length] = prefix[:prefix_length]
+            prefix = as_numpy(action_prefix).astype(np.float32)
+            short_shape = (size, prefix_length, self.action_dim) if batched else (prefix_length, self.action_dim)
+            if prefix.shape not in (short_shape, shape) or not np.isfinite(prefix).all():
+                raise ValueError(
+                    "A finite action_prefix with matching batch and prefix length (or full chunk) is required"
+                )
+            prefix_batch = prefix if batched else prefix[None]
+            padded = np.zeros((size, *action_shape), dtype=np.float32)
+            padded[:, :prefix_length] = prefix_batch[:, :prefix_length]
             actions = self._sample_rtc(
                 batch,
-                normalize(padded, self.norm_stats["actions"])[None],
+                normalize(padded, self.norm_stats["actions"]),
                 prefix_length=prefix_length,
                 num_steps=self.diffusion_steps,
-                noise=noise[None],
+                noise=noise_batch,
             )
         else:
-            actions = self._sample(batch, num_steps=self.diffusion_steps, noise=noise[None])
-        actions = unnormalize(np.asarray(jax.device_get(actions))[0], self.norm_stats["actions"]).astype(np.float32)
-        if actions.shape != shape or not np.isfinite(actions).all():
+            actions = self._sample(batch, num_steps=self.diffusion_steps, noise=noise_batch)
+        actions = unnormalize(np.asarray(jax.device_get(actions)), self.norm_stats["actions"]).astype(np.float32)
+        if actions.shape != (size, *action_shape) or not np.isfinite(actions).all():
             raise ValueError("Policy produced invalid actions")
-        return actions
+        return actions if batched else actions[0]
