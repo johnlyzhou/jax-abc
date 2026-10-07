@@ -50,6 +50,7 @@ class DiTPolicy(nnx.Module):
             backbone_kwargs = dict(
                 cond_embed_dim=config.task_embed_dim,
                 num_readout_tokens=config.dino_num_readout_tokens,
+                num_cameras=len(self.camera_keys),
             )
         img_backbone_def = backbone_cls(
             embed_dim=config.vit_embed_dim,
@@ -218,14 +219,21 @@ class DiTPolicy(nnx.Module):
             if self.use_readouts:
                 # Match concatenated images: all examples from camera 0, then camera 1, etc.
                 all_tasks = jnp.concatenate([task_vec_clip] * num_cameras, axis=0)
-                all_tokens = self.networks["img_backbone"](all_images, all_tasks)
+                camera_ids = jnp.repeat(jnp.arange(num_cameras), B)
+                all_tokens = self.networks["img_backbone"](all_images, all_tasks, camera_ids)
             else:
                 all_tokens = self.networks["img_backbone"](all_images)
             all_tokens = einops.rearrange(all_tokens, "(nc b) p d -> nc b p d", nc=num_cameras)
         else:
             # Process image batches sequentially (per-camera).
-            args = (task_vec_clip,) if self.use_readouts else ()
-            all_tokens = jnp.stack([self.networks["img_backbone"](images[cam], *args) for cam in self.camera_keys])
+            all_tokens = jnp.stack(
+                [
+                    self.networks["img_backbone"](images[cam], task_vec_clip, idx)
+                    if self.use_readouts
+                    else self.networks["img_backbone"](images[cam])
+                    for idx, cam in enumerate(self.camera_keys)
+                ]
+            )
 
         if not self.use_readouts:
             all_tokens = self.pool_vision_tokens(all_tokens)
