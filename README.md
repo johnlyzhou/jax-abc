@@ -215,7 +215,7 @@ finally:
 ```
 
 Pass `video_dir` and `cameras` to `evaluate` to record videos. The evaluator
-accepts any `actor_fn(observations=obs, rng=keys)` returning physical actions of
+accepts any `actor_fn(observations=obs, rng=keys)` returning actions of
 shape `(num_envs, execute_chunk_dim, action_dim)`. `rng` contains one JAX key per
 world. Actors need no `.reset()` method, `.seed` attribute, or model metadata.
 

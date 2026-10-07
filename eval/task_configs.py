@@ -14,7 +14,7 @@ DEFAULT_HORIZON_CHUNKS = 236
 
 @dataclass(frozen=True)
 class TaskEvalConfig:
-    """Task-specific time budget and its provenance."""
+    """Task-specific time budget and the source of that setting."""
 
     timeout_seconds: float | None = None
     source: str = "reference fallback; paper timeout unspecified"

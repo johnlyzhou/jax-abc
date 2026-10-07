@@ -35,7 +35,7 @@ def rollout_world(raw, policy, args, seed):
         return policy.infer(scalar, **kwargs)[None]
 
     batched = SimpleNamespace(
-        infer=infer, chunk_length=policy.chunk_length, action_dim=policy.action_dim, trained_max_prefix=8
+        infer=infer, chunk_length=policy.chunk_length, action_dim=policy.action_dim, max_prefix_length=8
     )
     env = SimulationEnv(
         ABCBackend(raw),
@@ -98,11 +98,11 @@ class EvaluationTest(unittest.TestCase):
             np.testing.assert_allclose(actions, 2, atol=3e-6)
 
     def test_wrapper_normalization_and_prefix(self):
-        """Physical prefixes round-trip and camera/state inputs match training."""
+        """Action prefixes round-trip and camera/state inputs match training."""
         policy = DiTInferencePolicy.__new__(DiTInferencePolicy)
         policy.model_config = ConfigDict({"state_dim": 2, "camera_keys": ("top",)})
         policy.chunk_length, policy.action_dim = 4, 2
-        policy.trained_max_prefix = 3
+        policy.max_prefix_length = 3
         policy.diffusion_steps = 10
         policy.norm_preset = "imagenet"
         policy.norm_stats = {
@@ -116,7 +116,7 @@ class EvaluationTest(unittest.TestCase):
             captured.update(batch=batch, prefix=prefix, kwargs=kwargs)
             return prefix
 
-        policy._sample_rtc = sample
+        policy._sample_rtc_fn = sample
         result = policy.infer(
             {"state": np.array([5, 10]), "images": {"top": np.zeros((3, 168, 224), np.uint8)}, "prompt": "test"},
             noise=np.zeros((4, 2)),
@@ -126,8 +126,6 @@ class EvaluationTest(unittest.TestCase):
         np.testing.assert_allclose(captured["batch"]["state"], [[2, 2]], atol=2e-6)
         self.assertEqual(captured["batch"]["images"]["top"].shape, (1, 224, 224, 3))
         np.testing.assert_allclose(result[:2], [[7, 11], [9, 14]], atol=2e-6)
-        with self.assertRaises(ValueError):
-            policy.infer({}, prefix_length=3)
 
     def test_executed_prefix_alignment_and_progress(self):
         """Skip the prefix slots and carry the executed tail into the next call."""

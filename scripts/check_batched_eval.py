@@ -97,7 +97,7 @@ class FakeEnv:
 class FakePolicy:
     """Record calls and emit fixed actions so rollout bookkeeping is observable."""
 
-    chunk_length, action_dim, trained_max_prefix = 4, 1, 3
+    chunk_length, action_dim, max_prefix_length = 4, 1, 3
     model_config = SimpleNamespace(camera_keys=("top",))
 
     def __init__(self):
@@ -172,7 +172,7 @@ class BatchedEvaluationTest(unittest.TestCase):
         """Each batch element retains its own prompt, state, prefix, and image."""
         policy = DiTInferencePolicy.__new__(DiTInferencePolicy)
         policy.model_config = ConfigDict({"state_dim": 2, "camera_keys": ("top",)})
-        policy.chunk_length, policy.action_dim, policy.trained_max_prefix = 4, 2, 3
+        policy.chunk_length, policy.action_dim, policy.max_prefix_length = 4, 2, 3
         policy.norm_preset, policy.diffusion_steps = "imagenet", 10
         policy.norm_stats = {k: {"mean": np.array([3, 5]), "std": np.array([2, 4])} for k in ("state", "actions")}
         captured = []
@@ -185,7 +185,7 @@ class BatchedEvaluationTest(unittest.TestCase):
             captured.append(batch)
             return prefix
 
-        policy._sample_rtc = sample
+        policy._sample_rtc_fn = sample
         states = np.array([[5, 9], [7, 13]], np.float32)
         images = np.stack([np.zeros((3, 168, 224), np.uint8), np.full((3, 168, 224), 255, np.uint8)])
         prefix = np.array([[[7, 13]], [[9, 17]]], np.float32)

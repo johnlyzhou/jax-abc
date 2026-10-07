@@ -1,8 +1,12 @@
 """JAX ABC inference and stateful action-chunk sampling for simulation evaluation."""
 
+from __future__ import annotations
+
 import json
 import pickle
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
 
 import jax
 import numpy as np
@@ -10,44 +14,58 @@ from abc_minimal.preprocess import (
     load_norm_stats,
     normalize,
     preset_for_backbone,
-    resize_pad_normalize,
     resize_pad_normalize_batch,
     unnormalize,
 )
 from flax import nnx
 from ml_collections import ConfigDict
+from numpy.typing import ArrayLike, NDArray
 
 from agents.dit import DiTPolicy
 from networks.clip import CLIPTextEmbedder
 from utils.nnx_utils import module_jit
 from utils.train_state import restore_model_state
 
+if TYPE_CHECKING:
+    from torch import Tensor
+
+
+class Observation(TypedDict):
+    """Raw single or batched observation inputs."""
+
+    state: ArrayLike | Tensor
+    images: Mapping[str, ArrayLike | Tensor]
+    prompt: str | Sequence[str]
+
 
 class DiTInferencePolicy:
-    """Single or batched inference with raw CHW images and physical-unit actions."""
+    """Single or batched inference with raw CHW images."""
 
     def __init__(
         self,
-        checkpoint,
+        checkpoint: str | Path,
         *,
-        norm_stats_path=None,
-        clip_checkpoint="checkpoints/clip_vitb32_text_nnx.pkl",
-        clip_bpe="cache/clip/bpe_simple_vocab_16e6.txt.gz",
-        diffusion_steps=10,
-        seed=0,
-    ):
+        norm_stats_path: str | Path | None = None,
+        clip_checkpoint: str | Path = "checkpoints/clip_vitb32_text_nnx.pkl",
+        clip_bpe: str | Path = "cache/clip/bpe_simple_vocab_16e6.txt.gz",
+        diffusion_steps: int = 10,
+        seed: int = 0,
+    ) -> None:
         """Load a model export or full TrainState, without initializing an optimizer."""
-        if diffusion_steps <= 0:
-            raise ValueError("diffusion_steps must be positive")
+        # Read the model configuration and training step alongside the saved model state.
         path = Path(checkpoint).expanduser().resolve()
         with path.open("rb") as file:
             saved = pickle.load(file)
         self.model_config = ConfigDict(saved["model_config"])
         self.source_step = int(saved.get("step", saved.get("source_step", 0)))
+
+        # Check for a saved mapping from simulation task names to prompts.
         self.sim_prompt_map = saved.get("sim_prompt_map", {})
-        sidecar = path.with_suffix(".json")
-        if sidecar.exists():
-            self.sim_prompt_map = json.loads(sidecar.read_text()).get("sim_prompt_map", self.sim_prompt_map)
+        metadata_path = path.with_suffix(".json")
+        if metadata_path.exists():
+            self.sim_prompt_map = json.loads(metadata_path.read_text()).get("sim_prompt_map", self.sim_prompt_map)
+
+        # Match training normalization; latest/ checkpoints share their parent's stats.
         if norm_stats_path is None:
             norm_stats_path = path.parent / "norm_stats.json"
             if not norm_stats_path.exists() and path.parent.name == "latest":
@@ -55,128 +73,137 @@ class DiTInferencePolicy:
         self.norm_stats_path = Path(norm_stats_path).expanduser().resolve()
         self.norm_stats = load_norm_stats(self.norm_stats_path)
         self.norm_preset = preset_for_backbone(self.model_config.vision_backbone)
+        self.embedder = CLIPTextEmbedder(clip_checkpoint, clip_bpe)
+
+        # Expose the action layout and exclusive upper bound for prefix conditioning.
         self.chunk_length = self.model_config.chunk_length
+        self.max_prefix_length = self.model_config.get("max_action_prefix", 0)
         self.action_dim = self.model_config.action_dim
-        self.trained_max_prefix = self.model_config.get("max_action_prefix", 0)
-        # Shape-only construction avoids allocating random full-model weights.
+        self.diffusion_steps = diffusion_steps
+
+        # Shape-only construction to avoid allocating full-model weights.
         model = nnx.eval_shape(lambda: DiTPolicy(seed, self.model_config))
-        # Converted exports contain parameters/constants only, leaving abstract
-        # RNGs from eval_shape. Materialize those before restoring any saved RNGs.
+        # Reinitialize RNGs in case the checkpoint didn't save them (will be overwritten if they were saved).
         nnx.reseed(model, params=seed, training=seed, sampling=seed)
         restore_model_state(model, saved["state"])
         del saved
+
+        # Place restored state on the JAX device and compile both sampling paths in eval mode.
         nnx.update(model, jax.device_put(nnx.state(model)))
         model.eval()
-        self._sample = module_jit(model.sample_actions, static_argnames=("num_steps",))
-        self._sample_rtc = module_jit(model.sample_actions_rtc, static_argnames=("prefix_length", "num_steps"))
-        self.embedder = CLIPTextEmbedder(clip_checkpoint, clip_bpe)
-        self.diffusion_steps = diffusion_steps
-        # Explicit host noise avoids reusing the frozen RNG in module_jit.
-        self.rng = np.random.default_rng(seed)
+        self._sample_fn = module_jit(model.sample_actions, static_argnames=("num_steps",))
+        self._sample_rtc_fn = module_jit(model.sample_actions_rtc, static_argnames=("prefix_length", "num_steps"))
 
-    def infer(self, obs, noise=None, action_prefix=None, prefix_length=0):
-        """Return physical-unit actions, shaped (T, A) or (B, T, A).
+        self.rng = np.random.default_rng(seed)  # Create another RNG since the one in module_jit is frozen.
 
-        Batched observations contain states (B, S), images (B, C, H, W), and
-        either one prompt or a prompt per world. NumPy and Torch CUDA images
-        are accepted; preprocessing currently transfers pixels through the CPU.
-        Prefixes must match the observation's batch shape and use physical units.
+    def infer(
+        self,
+        obs: Observation,
+        noise: ArrayLike | Tensor | None = None,
+        action_prefix: ArrayLike | Tensor | None = None,
+        prefix_length: int = 0,
+    ) -> NDArray[np.float32]:
+        """Sample a full action chunk from raw observations.
+
+        Args:
+            obs: Robot state of shape (S,) or (B, S), camera images of shape (C, H, W) or (B, C, H, W), and one prompt
+                or a prompt per world.
+            noise: Initial diffusion noise of shape (T, A) or (B, T, A), matching the observation's batch shape.
+                Generated by the host RNG if omitted.
+            action_prefix: Unnormalized actions of shape (prefix_length, A) or (B, prefix_length, A). If a full chunk
+                is passed in, only the first prefix_length positions are used. Required when 'prefix_length' is nonzero.
+            prefix_length: Number of prefix actions to hold fixed during sampling.
+
+        Returns:
+            Unnormalized actions as a float32 NumPy array of shape (T, A) or (B, T, A).
         """
         from eval.environments import as_numpy
 
         prefix_length = int(prefix_length)
-        if not 0 <= prefix_length <= self.chunk_length:
-            raise ValueError("prefix_length must be between zero and chunk_length")
-        if prefix_length and prefix_length >= self.trained_max_prefix:
-            raise ValueError("prefix_length exceeds the checkpoint's exclusive training bound")
+
+        # Use a leading batch axis internally, even for a single observation.
         state = as_numpy(obs["state"]).astype(np.float32)
         batched = state.ndim == 2
-        if state.ndim not in (1, 2) or state.shape[-1] != self.model_config.state_dim or not np.isfinite(state).all():
-            raise ValueError("Expected finite state shaped (state_dim,) or (batch, state_dim)")
         states = state if batched else state[None]
         size = len(states)
-        if size == 0:
-            raise ValueError("Observation batch must be nonempty")
         prompt = obs["prompt"]
         prompts = [prompt] * size if isinstance(prompt, str) else list(prompt)
-        if len(prompts) != size or any(not isinstance(p, str) for p in prompts):
-            raise ValueError("Expected one prompt string per world")
+
+        # Resize/pad and normalize cameras, then convert BCHW pixels to the model's BHWC layout.
         images = {}
         for camera in self.model_config.camera_keys:
             raw = as_numpy(obs["images"][camera])
-            if batched:
-                if raw.ndim != 4 or raw.shape[:2] != (size, 3):
-                    raise ValueError(f"Expected {camera} images shaped (batch, 3, height, width)")
-                images[camera] = resize_pad_normalize_batch(raw, preset=self.norm_preset).numpy().transpose(0, 2, 3, 1)
-            else:
-                if raw.ndim != 3 or raw.shape[0] != 3:
-                    raise ValueError(f"Expected {camera} image shaped (3, height, width)")
-                images[camera] = resize_pad_normalize(raw, preset=self.norm_preset).numpy().transpose(1, 2, 0)[None]
+            raw = raw if batched else raw[None]
+            images[camera] = resize_pad_normalize_batch(raw, preset=self.norm_preset).numpy().transpose(0, 2, 3, 1)
+
+        # Assemble training-format inputs: normalized robot state and CLIP prompt embeddings.
         batch = {
             "state": normalize(states, self.norm_stats["state"]),
             "images": images,
             "task_vec_clip": self.embedder.encode(prompts),
         }
-        action_shape = (self.chunk_length, self.action_dim)
-        shape = (size, *action_shape) if batched else action_shape
-        noise = (
-            self.rng.standard_normal(shape, dtype=np.float32) if noise is None else as_numpy(noise).astype(np.float32)
-        )
-        if noise.shape != shape or not np.isfinite(noise).all():
-            raise ValueError(f"noise must be finite with shape {shape}")
-        noise_batch = noise if batched else noise[None]
+        shape = (size, self.chunk_length, self.action_dim)
+
+        # Always pass explicit noise since module_jit freezes the model's RNG state.
+        if noise is None:
+            noise = self.rng.standard_normal(shape, dtype=np.float32)
+        else:
+            noise = as_numpy(noise).astype(np.float32)
+            noise = noise if batched else noise[None]
+
         if prefix_length:
+            # Normalize the action prefix in a full-chunk buffer; sampling ignores its padded tail.
             prefix = as_numpy(action_prefix).astype(np.float32)
-            short_shape = (size, prefix_length, self.action_dim) if batched else (prefix_length, self.action_dim)
-            if prefix.shape not in (short_shape, shape) or not np.isfinite(prefix).all():
-                raise ValueError(
-                    "A finite action_prefix with matching batch and prefix length (or full chunk) is required"
-                )
             prefix_batch = prefix if batched else prefix[None]
-            padded = np.zeros((size, *action_shape), dtype=np.float32)
+            padded = np.zeros(shape, dtype=np.float32)
             padded[:, :prefix_length] = prefix_batch[:, :prefix_length]
-            actions = self._sample_rtc(
+            actions = self._sample_rtc_fn(
                 batch,
                 normalize(padded, self.norm_stats["actions"]),
                 prefix_length=prefix_length,
                 num_steps=self.diffusion_steps,
-                noise=noise_batch,
+                noise=noise,
             )
         else:
-            actions = self._sample(batch, num_steps=self.diffusion_steps, noise=noise_batch)
+            actions = self._sample_fn(batch, num_steps=self.diffusion_steps, noise=noise)
+
+        # Unnormalize actions and return host arrays, removing only an internally added batch axis.
         actions = unnormalize(np.asarray(jax.device_get(actions)), self.norm_stats["actions"]).astype(np.float32)
-        if actions.shape != (size, *action_shape) or not np.isfinite(actions).all():
-            raise ValueError("Policy produced invalid actions")
         return actions if batched else actions[0]
 
 
 class DiTActor:
     """Adapt DiT inference to the evaluator's callable and optional-carry API."""
 
-    def __init__(self, policy: DiTInferencePolicy, *, execute_chunk_dim: int = 15, prefix_length: int = 0):
-        """Validate the DiT-specific prediction and executed-prefix alignment."""
-        if execute_chunk_dim <= 0 or prefix_length < 0:
-            raise ValueError("execute_chunk_dim must be positive and prefix_length nonnegative")
-        if prefix_length > execute_chunk_dim or prefix_length + execute_chunk_dim > policy.chunk_length:
-            raise ValueError("Require prefix_length <= execute_chunk_dim and their sum <= chunk_length")
-        if prefix_length and prefix_length >= policy.trained_max_prefix:
-            raise ValueError("prefix_length exceeds the checkpoint's exclusive training bound")
+    def __init__(self, policy: DiTInferencePolicy, *, execute_chunk_dim: int = 15, prefix_length: int = 0) -> None:
+        """Configure action slicing and prefix carry for evaluation."""
+        assert prefix_length == 0 or prefix_length < policy.max_prefix_length, "Prefix length exceeds training range."
         self.policy, self.execute_chunk_dim = policy, execute_chunk_dim
         self.prefix_length = prefix_length
 
-    def initialize_carry(self, *, observations):
+    def initialize_carry(self, *, observations: Observation) -> NDArray:
         """Initialize the historical action prefix from each world's robot state."""
         return np.repeat(np.asarray(observations["state"])[:, None, :], self.prefix_length, axis=1)
 
-    def __call__(self, *, observations, rng, carry=None):
-        """Sample a prediction and return only the physical actions to execute.
+    def __call__(
+        self,
+        *,
+        observations: Observation,
+        rng: jax.Array,
+        carry: NDArray | jax.Array | None = None,
+    ) -> NDArray[np.float32] | tuple[NDArray[np.float32], NDArray[np.float32]]:
+        """Sample a prediction and return only the actions to execute.
 
-        rng is a batch of JAX keys. With a nonzero prefix, carry contains the
-        previous executed tail and the return value includes the updated tail.
-        The stateless, zero-prefix path returns actions alone.
+        Args:
+            observations: Batched robot states, camera images, and task prompts.
+            rng: One JAX sampling key per world.
+            carry: Action prefix of shape (B, prefix_length, A). Initially supplied by initialize_carry, then taken from
+                the previous executed tail. Required when prefix_length is nonzero.
+
+        Returns:
+            Actions of shape (B, execute_chunk_dim, A). With a nonzero prefix_length, returns (actions, carry), where
+            carry is the last prefix_length executed actions for the next prediction.
         """
-        if self.prefix_length and carry is None:
-            raise ValueError("Prefix-conditioned DiT requires initialize_carry as carry_init_fn")
         noise = jax.vmap(
             lambda key: jax.random.normal(
                 key, (self.policy.chunk_length, self.policy.action_dim), dtype=jax.numpy.float32

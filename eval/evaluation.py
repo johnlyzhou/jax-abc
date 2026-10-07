@@ -59,7 +59,7 @@ def rollout(
 ):
     """Run one cohort using a stateless callable or a callable with explicit carry.
 
-    actor_fn(observations=obs, rng=keys) returns physical actions (B, T, A).
+    actor_fn(observations=obs, rng=keys) returns actions (B, T, A).
     With carry_init_fn(observations=obs), pass carry to the actor and expect
     (actions, next_carry). Carry is a pytree of arrays with leading world axes;
     finished slots are zeroed before subsequent calls. rng contains one JAX

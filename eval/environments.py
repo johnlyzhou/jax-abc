@@ -7,13 +7,13 @@ import dataclasses
 import math
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from abc_minimal.sim_env import SimTaskEnv
-    from abc_sim.batched_env import BatchedWarpYAMEnv
-
 import numpy as np
 
 from eval.task_configs import TASK_EVAL_CONFIGS, TaskEvalConfig
+
+if TYPE_CHECKING:
+    from abc_minimal.sim_env import SimTaskEnv
+    from abc_sim.batched_env import BatchedWarpYAMEnv
 
 
 @dataclasses.dataclass(frozen=True)
