@@ -1,6 +1,6 @@
 """Reusable synchronous evaluation over a Gym-style chunked environment.
 
-The evaluator owns the selected episode cohort and reporting. Environments own
+The evaluator owns the selected episode cohort, sampling keys, and reporting. Environments own
 physics, task scores, termination, and time limits. Actors own sampling state.
 No checkpoint loading, simulator imports, or CLI namespaces are needed here.
 """
@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from eval.video import EpisodeVideos
@@ -31,16 +33,43 @@ class EvaluationConfig:
             raise ValueError("video_every_n_actions must be positive")
 
 
-def rollout(env, actor, *, seeds, episode_indices, options=None, recorder=None, progress=None):
-    """Run one cohort; reset both environment and actor and freeze ended episodes.
+def mask_carry(carry, active):
+    """Zero finished slots in a pytree of arrays with leading world axes."""
 
-    actor.reset(observation, episode_indices) initializes episode-local state;
-    actor(observation, active=mask) returns physical action chunks (B, T, A).
-    The environment uses Gym's five-result step convention with vector flags
-    and a list of per-world info dictionaries. No slot is reused mid-cohort.
+    def mask(value):
+        value = jnp.asarray(value)
+        if value.ndim == 0 or value.shape[0] != len(active):
+            raise ValueError("Carry leaves must be arrays with a leading num_envs axis")
+        return jnp.where(jnp.asarray(active).reshape((len(active),) + (1,) * (value.ndim - 1)), value, 0)
+
+    return jax.tree.map(mask, carry)
+
+
+def rollout(
+    actor_fn: Callable,
+    env,
+    *,
+    seeds,
+    episode_indices,
+    actor_seed=0,
+    carry_init_fn: Callable | None = None,
+    options=None,
+    recorder=None,
+    progress=None,
+):
+    """Run one cohort using a stateless callable or a callable with explicit carry.
+
+    actor_fn(observations=obs, rng=keys) returns physical actions (B, T, A).
+    With carry_init_fn(observations=obs), pass carry to the actor and expect
+    (actions, next_carry). Carry is a pytree of arrays with leading world axes;
+    finished slots are zeroed before subsequent calls. rng contains one JAX
+    key per world, derived from actor_seed, episode index, and chunk index.
     """
     observation, infos = env.reset(seed=seeds, options=options)
-    actor.reset(observation, episode_indices)
+    keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.key(actor_seed), i))(
+        jnp.asarray(episode_indices, dtype=jnp.uint32)
+    )
+    carry = carry_init_fn(observations=observation) if carry_init_fn is not None else None
     metrics = [[] for _ in seeds]
     active = np.ones(len(seeds), bool)
     old_callback = env.on_step
@@ -51,7 +80,14 @@ def rollout(env, actor, *, seeds, episode_indices, options=None, recorder=None, 
         chunk = 0
         while active.any():
             start = time.perf_counter()
-            actions = actor(observation, active=active.copy())
+            rng = jax.vmap(jax.random.fold_in, in_axes=(0, None))(keys, chunk)
+            if carry_init_fn is None:
+                actions = actor_fn(observations=observation, rng=rng)
+            else:
+                carry = mask_carry(carry, active)
+                actions, carry = actor_fn(observations=observation, rng=rng, carry=carry)
+            # Synchronize before timing and stepping, including jitted actor outputs.
+            actions = np.asarray(jax.device_get(actions))
             infer_s = time.perf_counter() - start
             start = time.perf_counter()
             observation, rewards, terminated, truncated, infos = env.step(actions)
@@ -72,14 +108,24 @@ def rollout(env, actor, *, seeds, episode_indices, options=None, recorder=None, 
             **{k: v for k, v in info.items() if k != "episode"},
             **info["episode"],
             "world_index": episode_indices[i],
-            "policy_seed": [actor.seed, episode_indices[i]],
+            "policy_seed": [actor_seed, episode_indices[i]],
             "chunk_metrics": metrics[i],
         }
         for i, info in enumerate(infos)
     ]
 
 
-def evaluate(env, actor, config=None, *, video_dir=None, cameras=(), progress: Callable | None = None):
+def evaluate(
+    actor_fn: Callable,
+    env,
+    config=None,
+    *,
+    actor_seed=0,
+    carry_init_fn: Callable | None = None,
+    video_dir=None,
+    cameras=(),
+    progress: Callable | None = None,
+):
     """Evaluate a fixed set of episodes and return per-episode records.
 
     The caller owns env and must close it. Video writers are always closed here.
@@ -99,8 +145,10 @@ def evaluate(env, actor, config=None, *, video_dir=None, cameras=(), progress: C
             include_terminal=env.metadata.get("record_terminal_frames", True),
         ) as videos:
             cohort = rollout(
+                actor_fn,
                 env,
-                actor,
+                actor_seed=actor_seed,
+                carry_init_fn=carry_init_fn,
                 seeds=[config.seed + i for i in indices],
                 episode_indices=indices,
                 options=options,

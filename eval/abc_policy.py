@@ -23,7 +23,7 @@ from utils.nnx_utils import module_jit
 from utils.train_state import restore_model_state
 
 
-class JaxInferencePolicy:
+class DiTInferencePolicy:
     """Single or batched inference with raw CHW images and physical-unit actions."""
 
     def __init__(
@@ -150,16 +150,11 @@ class JaxInferencePolicy:
         return actions if batched else actions[0]
 
 
-def policy_rng(seed, world_index):
-    """Give each world its own stream, independent of batch width and early stops."""
-    return np.random.default_rng([seed, world_index])
+class DiTActor:
+    """Adapt DiT inference to the evaluator's callable and optional-carry API."""
 
-
-class ChunkActor:
-    """Own per-episode noise streams and historical executed-action prefixes."""
-
-    def __init__(self, policy, *, execute_chunk_dim=15, prefix_length=0, seed=0):
-        """Validate chunk alignment once, before creating a simulator."""
+    def __init__(self, policy: DiTInferencePolicy, *, execute_chunk_dim: int = 15, prefix_length: int = 0):
+        """Validate the DiT-specific prediction and executed-prefix alignment."""
         if execute_chunk_dim <= 0 or prefix_length < 0:
             raise ValueError("execute_chunk_dim must be positive and prefix_length nonnegative")
         if prefix_length > execute_chunk_dim or prefix_length + execute_chunk_dim > policy.chunk_length:
@@ -167,29 +162,33 @@ class ChunkActor:
         if prefix_length and prefix_length >= policy.trained_max_prefix:
             raise ValueError("prefix_length exceeds the checkpoint's exclusive training bound")
         self.policy, self.execute_chunk_dim = policy, execute_chunk_dim
-        self.prefix_length, self.seed = prefix_length, seed
+        self.prefix_length = prefix_length
 
-    def reset(self, observation, episode_indices):
-        """Initialize each prefix from robot state and each RNG from global episode ID."""
-        self.streams = [policy_rng(self.seed, i) for i in episode_indices]
-        self.prefix = np.repeat(np.asarray(observation["state"])[:, None, :], self.prefix_length, axis=1)
+    def initialize_carry(self, *, observations):
+        """Initialize the historical action prefix from each world's robot state."""
+        return np.repeat(np.asarray(observations["state"])[:, None, :], self.prefix_length, axis=1)
 
-    def __call__(self, observation, *, active):
-        """Return only the actions to execute, excluding historical prefix slots."""
-        self.prefix[~active] = 0
-        noise = np.stack(
-            [
-                rng.standard_normal((self.policy.chunk_length, self.policy.action_dim), dtype=np.float32)
-                for rng in self.streams
-            ]
-        )
+    def __call__(self, *, observations, rng, carry=None):
+        """Sample a prediction and return only the physical actions to execute.
+
+        rng is a batch of JAX keys. With a nonzero prefix, carry contains the
+        previous executed tail and the return value includes the updated tail.
+        The stateless, zero-prefix path returns actions alone.
+        """
+        if self.prefix_length and carry is None:
+            raise ValueError("Prefix-conditioned DiT requires initialize_carry as carry_init_fn")
+        noise = jax.vmap(
+            lambda key: jax.random.normal(
+                key, (self.policy.chunk_length, self.policy.action_dim), dtype=jax.numpy.float32
+            )
+        )(rng)
         actions = self.policy.infer(
-            observation,
-            noise=noise,
-            action_prefix=self.prefix if self.prefix_length else None,
+            observations,
+            noise=np.asarray(jax.device_get(noise)),
+            action_prefix=carry if self.prefix_length else None,
             prefix_length=self.prefix_length,
         )
         executed = actions[:, self.prefix_length : self.prefix_length + self.execute_chunk_dim]
         if self.prefix_length:
-            self.prefix = executed[:, -self.prefix_length :].copy()
+            return executed, executed[:, -self.prefix_length :].copy()
         return executed

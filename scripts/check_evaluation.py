@@ -3,9 +3,10 @@
 import unittest
 from unittest.mock import patch
 
+import jax
 import numpy as np
 
-from eval.abc_policy import ChunkActor
+from eval.abc_policy import DiTActor
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import EvaluationConfig, aggregate, evaluate, rollout
 from eval.video import EpisodeVideos
@@ -60,15 +61,73 @@ class EvaluationInterfaceTest(unittest.TestCase):
     def test_cohorts_and_actor_reset(self):
         """Batch completion resets actor state and retains every selected seed."""
         policy = FakePolicy()
-        actor = ChunkActor(policy, execute_chunk_dim=2, prefix_length=1, seed=7)
-        records = evaluate(self.make_env(), actor, EvaluationConfig(num_episodes=4, seed=123))
+        actor = DiTActor(policy, execute_chunk_dim=2, prefix_length=1)
+        records = evaluate(
+            actor,
+            self.make_env(),
+            EvaluationConfig(num_episodes=4, seed=123),
+            actor_seed=7,
+            carry_init_fn=actor.initialize_carry,
+        )
         self.assertEqual([r["world_seed"] for r in records], [123, 124, 125, 126])
         self.assertEqual([r["world_index"] for r in records], [0, 1, 2, 3])
         self.assertEqual(aggregate(records)["num_worlds"], 4)
         # First inference of the second cohort starts from reset state, not the previous chunk.
         np.testing.assert_array_equal(policy.calls[2][1]["action_prefix"], np.zeros((2, 1, 1)))
         with self.assertRaises(ValueError):
-            evaluate(self.make_env(), actor, EvaluationConfig(num_episodes=3))
+            evaluate(actor, self.make_env(), EvaluationConfig(num_episodes=3), carry_init_fn=actor.initialize_carry)
+
+    def test_plain_stateless_actor(self):
+        """A plain function using jitted sampling needs no actor attributes."""
+
+        @jax.jit
+        def sample(rng):
+            return jax.vmap(lambda key: jax.random.normal(key, (2, 1)))(rng)
+
+        def actor_fn(*, observations, rng):
+            return sample(rng)
+
+        records = evaluate(actor_fn, self.make_env(), EvaluationConfig(num_episodes=4, seed=123), actor_seed=42)
+        self.assertEqual([r["steps"] for r in records], [1, 3, 3, 3])
+        self.assertEqual([r["policy_seed"] for r in records], [[42, i] for i in range(4)])
+
+    def test_generic_pytree_carry(self):
+        """Carry resets for new cohorts and masks a completed slot before the next call."""
+        initializations, calls = [], []
+
+        def initialize(*, observations):
+            initializations.append(observations)
+            return {"memory": np.ones((2, 3)), "count": np.zeros(2, dtype=np.int32)}
+
+        def actor_fn(*, observations, rng, carry):
+            calls.append(carry)
+            return np.ones((2, 2, 1)), jax.tree.map(lambda x: x + 1, carry)
+
+        records = evaluate(
+            actor_fn, self.make_env(), EvaluationConfig(num_episodes=4, seed=123), carry_init_fn=initialize
+        )
+        self.assertEqual(len(records), 4)
+        self.assertEqual(len(initializations), 2)
+        np.testing.assert_array_equal(calls[1]["memory"], [[0, 0, 0], [2, 2, 2]])
+        np.testing.assert_array_equal(calls[1]["count"], [0, 1])
+        np.testing.assert_array_equal(calls[2]["memory"], np.ones((2, 3)))
+        np.testing.assert_array_equal(calls[2]["count"], [0, 0])
+
+    def test_actor_seed_controls_sampling_keys(self):
+        """Sampling keys repeat for the same seed and change with a new actor seed."""
+
+        def collect(seed):
+            keys = []
+
+            def actor_fn(*, observations, rng):
+                keys.append(np.asarray(jax.random.key_data(rng)))
+                return np.ones((2, 2, 1))
+
+            evaluate(actor_fn, self.make_env(), EvaluationConfig(num_episodes=2, seed=123), actor_seed=seed)
+            return np.stack(keys)
+
+        np.testing.assert_array_equal(collect(7), collect(7))
+        self.assertFalse(np.array_equal(collect(7), collect(8)))
 
     def test_maintenance_failure(self):
         """Maintenance success continues until failure, even inside a chunk."""
@@ -95,12 +154,12 @@ class EvaluationInterfaceTest(unittest.TestCase):
         env = self.make_env()
         callback = object()
         env.on_step = callback
-        actor = ChunkActor(FakePolicy(), execute_chunk_dim=2)
+        actor = DiTActor(FakePolicy(), execute_chunk_dim=2)
         with (
             patch.object(FakePolicy, "infer", side_effect=RuntimeError("policy failure")),
             self.assertRaisesRegex(RuntimeError, "policy failure"),
         ):
-            rollout(env, actor, seeds=[123, 124], episode_indices=[0, 1])
+            rollout(actor, env, seeds=[123, 124], episode_indices=[0, 1])
         self.assertIs(env.on_step, callback)
         with patch("imageio.v2.get_writer") as writer:
             with self.assertRaisesRegex(RuntimeError, "policy failure"), EpisodeVideos("/tmp", [0, 1], ()):

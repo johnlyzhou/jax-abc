@@ -14,7 +14,7 @@ import numpy as np
 from flax import nnx
 from ml_collections import ConfigDict
 
-from eval.abc_policy import ChunkActor, JaxInferencePolicy
+from eval.abc_policy import DiTActor, DiTInferencePolicy
 from eval.environments import ABCBackend, SimulationEnv, resolve_horizon, rollout_over
 from eval.evaluation import rollout
 from eval_sim import jsonable
@@ -44,8 +44,14 @@ def rollout_world(raw, policy, args, seed):
         num_chunks=args.num_chunks,
         timeout_seconds=args.timeout_seconds,
     )
-    actor = ChunkActor(batched, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
-    return rollout(env, actor, seeds=[seed], episode_indices=[0])[0]
+    actor = DiTActor(batched, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
+    return rollout(
+        actor,
+        env,
+        seeds=[seed],
+        episode_indices=[0],
+        carry_init_fn=actor.initialize_carry if args.prefix_length else None,
+    )[0]
 
 
 class EvaluationTest(unittest.TestCase):
@@ -85,7 +91,7 @@ class EvaluationTest(unittest.TestCase):
                 patch("eval.abc_policy.DiTPolicy", TinyPolicy),
                 patch("eval.abc_policy.CLIPTextEmbedder", return_value=embedder),
             ):
-                policy = JaxInferencePolicy(path / "model.pkl")
+                policy = DiTInferencePolicy(path / "model.pkl")
                 actions = policy.infer(
                     {"state": np.zeros(2), "images": {"top": np.zeros((3, 224, 224), np.uint8)}, "prompt": "test"}
                 )
@@ -93,7 +99,7 @@ class EvaluationTest(unittest.TestCase):
 
     def test_wrapper_normalization_and_prefix(self):
         """Physical prefixes round-trip and camera/state inputs match training."""
-        policy = JaxInferencePolicy.__new__(JaxInferencePolicy)
+        policy = DiTInferencePolicy.__new__(DiTInferencePolicy)
         policy.model_config = ConfigDict({"state_dim": 2, "camera_keys": ("top",)})
         policy.chunk_length, policy.action_dim = 4, 2
         policy.trained_max_prefix = 3

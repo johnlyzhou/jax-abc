@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 from ml_collections import ConfigDict
 
-from eval.abc_policy import ChunkActor, JaxInferencePolicy
+from eval.abc_policy import DiTActor, DiTInferencePolicy
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import rollout
 from eval.video import VideoRecorder
@@ -22,13 +22,13 @@ def rollout_batch(raw, policy, args, start, videos):
         num_chunks=args.num_chunks,
         timeout_seconds=args.timeout_seconds,
     )
-    actor = ChunkActor(
-        policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length, seed=args.policy_seed
-    )
+    actor = DiTActor(policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
     indices = list(range(start, start + args.parallel_worlds))
     return rollout(
-        env,
         actor,
+        env,
+        actor_seed=args.policy_seed,
+        carry_init_fn=actor.initialize_carry if args.prefix_length else None,
         seeds=[args.seed + i for i in indices],
         episode_indices=indices,
         recorder=VideoRecorder(videos, policy.model_config.camera_keys, every_n_actions=args.video_every_n_actions),
@@ -170,7 +170,7 @@ class BatchedEvaluationTest(unittest.TestCase):
 
     def test_batched_wrapper_matches_individual_preprocessing(self):
         """Each batch element retains its own prompt, state, prefix, and image."""
-        policy = JaxInferencePolicy.__new__(JaxInferencePolicy)
+        policy = DiTInferencePolicy.__new__(DiTInferencePolicy)
         policy.model_config = ConfigDict({"state_dim": 2, "camera_keys": ("top",)})
         policy.chunk_length, policy.action_dim, policy.trained_max_prefix = 4, 2, 3
         policy.norm_preset, policy.diffusion_steps = "imagenet", 10

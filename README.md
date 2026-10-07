@@ -164,7 +164,7 @@ or full TrainState checkpoints (`checkpoint_*.pkl`) using the installed ABC
 simulator. It restores model state without constructing an optimizer, uses the
 local CLIP text encoder, and reuses ABC's image preprocessing, normalization,
 scene randomization, and task evaluators. Standard and conditional DINO use the
-same `eval.abc_policy.JaxInferencePolicy` wrapper. Full TrainState files still
+same `eval.abc_policy.DiTInferencePolicy` wrapper. Full TrainState files still
 need to be deserialized on the host; model-only exports use less host memory.
 
 The library is organized around one shared rollout loop, following the separation
@@ -172,8 +172,8 @@ of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
 
 - `eval/task_configs.py`: task timeout settings and their sources.
 - `eval/environments.py`: upstream CPU/MJWarp adapters, task termination and time-limit resolution.
-- `eval/abc_policy.py`: checkpoint loading, inference, per-episode sampling streams, and prefix state.
-- `eval/evaluation.py`: cohort selection, reusable `rollout`/`evaluate`, and metric aggregation.
+- `eval/abc_policy.py`: DiT checkpoint loading, inference, action slicing, and prefix carry.
+- `eval/evaluation.py`: cohort selection, sampling keys, reusable `rollout`/`evaluate`, and metric aggregation.
 - `eval/video.py`: streaming per-world videos and writer cleanup.
 - `eval_sim.py`: CLI validation, component construction, and JSON output.
 
@@ -189,14 +189,14 @@ only between chunks. Finished observations are zeroed; final scores stay in info
 No slot automatically resets. The evaluator resets the entire cohort when all
 slots have terminated or timed out.
 
-Library use, with an already loaded `JaxInferencePolicy`:
+Library use, with an already loaded `DiTInferencePolicy`:
 
 ```python
-from eval.abc_policy import ChunkActor
+from eval.abc_policy import DiTActor
 from eval.environments import make_env
 from eval.evaluation import EvaluationConfig, aggregate, evaluate
 
-actor = ChunkActor(policy, execute_chunk_dim=15, prefix_length=0, seed=0)
+actor_fn = DiTActor(policy, execute_chunk_dim=15, prefix_length=0)
 env = make_env(
     task="put_plastic_bottles_in_bin",
     prompt="sim put the plastic bottles in the bin",
@@ -208,20 +208,30 @@ config = EvaluationConfig(
     randomization={"bottle_count": 6, "randomize_variants": False, "randomize_scales": False},
 )
 try:
-    episodes = evaluate(env, actor, config)
+    episodes = evaluate(actor_fn, env, config, actor_seed=0)
     metrics = aggregate(episodes)
 finally:
     env.close()
 ```
 
-Pass `video_dir` and `cameras` to `evaluate` to record videos. Other actors can
-implement `reset(observation, episode_indices)` and
-`__call__(observation, *, active)` and expose their sampling `seed` for reporting.
-The existing CLI options, output fields, task budgets, seed streams, reset
-protocols, and per-mode video cadence are retained by the refactor. Sequential
-records also expose requested seeds and a `diverged=False` field; CPU simulator
-errors continue to propagate. Chunk `steps_s` now includes obtaining the next
-policy observation, as part of the environment step.
+Pass `video_dir` and `cameras` to `evaluate` to record videos. The evaluator
+accepts any `actor_fn(observations=obs, rng=keys)` returning physical actions of
+shape `(num_envs, execute_chunk_dim, action_dim)`. `rng` contains one JAX key per
+world. Actors need no `.reset()` method, `.seed` attribute, or model metadata.
+
+For stateful actors, pass `carry_init_fn(observations=obs)` to initialize carry
+at each cohort reset. The call becomes
+`actions, carry = actor_fn(observations=obs, rng=keys, carry=carry)`. Carry is a
+pytree of arrays with leading world axes; the evaluator zeros finished slots
+before subsequent calls. To use DiT prefix conditioning, construct
+`DiTActor(policy, prefix_length=5)` and pass
+`carry_init_fn=actor_fn.initialize_carry` to `evaluate`. Other models can supply
+their own callable and carry initializer without changing the evaluator.
+
+The CLI options, task budgets, reset protocols, and video cadence are retained.
+Sequential records expose requested seeds and a `diverged=False` field; CPU
+simulator errors propagate. Chunk `steps_s` includes obtaining the next policy
+observation as part of the environment step.
 
 Install the task's simulator assets first using the reference repository:
 
@@ -332,10 +342,9 @@ calls. Chunk timings in batched records describe the entire batch. Camera pixels
 currently pass through CPU preprocessing before JAX inference; this favors
 matching the existing preprocessing over eliminating host transfers.
 
-Policy noise now uses a separate stream seeded by `[policy_seed, world_index]`
-in both modes. This removes dependence on earlier trials' lengths and batch
-width. Summaries record `policy_noise=per_world_seed_v1`; older local evaluations
-used a shared stream across sequential trials, so their later-trial noise differs.
+The evaluator derives per-world JAX sampling keys from the policy seed, global
+episode index, and chunk index. Sampling for one episode is independent of batch
+width and earlier episodes' lengths. DiT converts these keys into diffusion noise.
 
 Run the small inference-unit and rollout-alignment checks on CPU:
 

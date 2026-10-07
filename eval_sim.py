@@ -58,7 +58,6 @@ def write_summary(out, args, policy, worlds, physics, revision):
         "prompt": args.prompt,
         "protocol": "synchronous",
         "arm_reset": "upstream_batch_reset" if args.parallel_worlds else "home_each_trial",
-        "policy_noise": "per_world_seed_v1",
         "config": {
             key: getattr(args, key)
             for key in (
@@ -165,9 +164,9 @@ def main():
     import abc_sim
     from abc_minimal.sim_env import task_prompt
 
-    from eval.abc_policy import ChunkActor, JaxInferencePolicy
+    from eval.abc_policy import DiTActor, DiTInferencePolicy
 
-    policy = JaxInferencePolicy(
+    policy = DiTInferencePolicy(
         args.checkpoint,
         norm_stats_path=args.norm_stats_path,
         clip_checkpoint=args.clip_checkpoint,
@@ -175,9 +174,7 @@ def main():
         diffusion_steps=args.diffusion_steps,
         seed=args.policy_seed,
     )
-    actor = ChunkActor(
-        policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length, seed=args.policy_seed
-    )
+    actor = DiTActor(policy, execute_chunk_dim=args.execute_chunk_dim, prefix_length=args.prefix_length)
     spec = abc_sim.get_task_spec(args.task)
     args.task = spec.name
     args.prompt = args.prompt or policy.sim_prompt_map.get(spec.name) or task_prompt(spec.name)
@@ -202,9 +199,11 @@ def main():
     )
     try:
         worlds = evaluate(
-            env,
             actor,
+            env,
             config,
+            actor_seed=args.policy_seed,
+            carry_init_fn=actor.initialize_carry if args.prefix_length else None,
             video_dir=out if args.save_video else None,
             cameras=policy.model_config.camera_keys,
             progress=print_progress,
