@@ -27,13 +27,13 @@ class EvalHorizon:
     source: str
 
 
-def resolve_horizon(task, control_dt, execute_chunk_dim, *, num_chunks=None, timeout_seconds=None):
+def resolve_horizon(task, control_dt, execute_length, *, num_chunks=None, timeout_seconds=None):
     """Resolve explicit overrides before task defaults, rounding up to an action.
 
     Seconds measure simulated control time, excluding reset settling and policy
     inference. The final chunk may be partial; overshoot is less than one action.
     """
-    if not math.isfinite(control_dt) or control_dt <= 0 or execute_chunk_dim <= 0:
+    if not math.isfinite(control_dt) or control_dt <= 0 or execute_length <= 0:
         raise ValueError("Control timestep and executed chunk length must be positive")
     if num_chunks is not None and timeout_seconds is not None:
         raise ValueError("Specify either num_chunks or timeout_seconds, not both")
@@ -41,15 +41,15 @@ def resolve_horizon(task, control_dt, execute_chunk_dim, *, num_chunks=None, tim
     if num_chunks is not None:
         if num_chunks <= 0:
             raise ValueError("num_chunks must be positive")
-        return EvalHorizon(num_chunks * execute_chunk_dim, num_chunks, control_dt, None, "explicit num_chunks")
+        return EvalHorizon(num_chunks * execute_length, num_chunks, control_dt, None, "explicit num_chunks")
     source = "explicit timeout_seconds" if timeout_seconds is not None else config.source
     timeout_seconds = config.timeout_seconds if timeout_seconds is None else timeout_seconds
     if timeout_seconds is None:
-        return EvalHorizon(config.fallback_chunks * execute_chunk_dim, config.fallback_chunks, control_dt, None, source)
+        return EvalHorizon(config.fallback_chunks * execute_length, config.fallback_chunks, control_dt, None, source)
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     max_steps = max(1, math.ceil(timeout_seconds / control_dt - 1e-9))
-    return EvalHorizon(max_steps, math.ceil(max_steps / execute_chunk_dim), control_dt, timeout_seconds, source)
+    return EvalHorizon(max_steps, math.ceil(max_steps / execute_length), control_dt, timeout_seconds, source)
 
 
 def as_numpy(value):
@@ -158,14 +158,14 @@ class SimulationEnv:
         backend: ABCBackend,
         *,
         task: str,
-        execute_chunk_dim: int = 15,
+        execute_length: int = 15,
         num_chunks: int | None = None,
         timeout_seconds: float | None = None,
     ):
         self.backend = backend
         self.num_envs = backend.num_envs
         self.task = task
-        self.execute_chunk_dim = execute_chunk_dim
+        self.execute_length = execute_length
         self.num_chunks = num_chunks
         self.timeout_seconds = timeout_seconds
         self.metadata = {
@@ -199,7 +199,7 @@ class SimulationEnv:
         self.horizon = resolve_horizon(
             self.task,
             self.control_dt,
-            self.execute_chunk_dim,
+            self.execute_length,
             num_chunks=self.num_chunks,
             timeout_seconds=self.timeout_seconds,
         )
@@ -253,8 +253,8 @@ class SimulationEnv:
             raise RuntimeError("No active worlds, call reset first.")
 
         actions = np.asarray(actions)
-        if actions.ndim != 3 or actions.shape[0] != self.num_envs or actions.shape[1] != self.execute_chunk_dim:
-            raise ValueError("Actions must have shape (num_envs, execute_chunk_dim, action_dim).")
+        if actions.ndim != 3 or actions.shape[0] != self.num_envs or actions.shape[1] != self.execute_length:
+            raise ValueError("Actions must have shape (num_envs, execute_length, action_dim).")
 
         for offset in range(actions.shape[1]):
             active = self.active.copy()
@@ -295,7 +295,7 @@ def make_env(
     camera_backend="mjwarp",
     height=168,
     width=224,
-    execute_chunk_dim=15,
+    execute_length=15,
     num_chunks=None,
     timeout_seconds=None,
 ):
@@ -323,7 +323,7 @@ def make_env(
     return SimulationEnv(
         backend,
         task=task,
-        execute_chunk_dim=execute_chunk_dim,
+        execute_length=execute_length,
         num_chunks=num_chunks,
         timeout_seconds=timeout_seconds,
     )

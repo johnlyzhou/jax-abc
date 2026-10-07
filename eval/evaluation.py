@@ -6,14 +6,15 @@ No checkpoint loading, simulator imports, or CLI namespaces are needed here.
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from eval.video import EpisodeVideos
+from eval.environments import SimulationEnv
+from eval.video import EpisodeVideos, VideoRecorder
 
 
 @dataclass(frozen=True)
@@ -47,15 +48,15 @@ def mask_carry(carry, active):
 
 def rollout(
     actor_fn: Callable,
-    env,
+    env: SimulationEnv,
     *,
-    seeds,
-    episode_indices,
-    actor_seed=0,
+    seeds: list[int],
+    episode_indices: Sequence[int],
+    actor_seed: int = 0,
     carry_init_fn: Callable | None = None,
-    options=None,
-    recorder=None,
-    progress=None,
+    options: dict | None = None,
+    recorder: VideoRecorder | None = None,
+    progress: Callable | None = None,
 ):
     """Run one cohort using a stateless callable or a callable with explicit carry.
 

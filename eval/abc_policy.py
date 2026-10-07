@@ -45,7 +45,6 @@ class DiTInferencePolicy:
         self,
         checkpoint: str | Path,
         *,
-        norm_stats_path: str | Path | None = None,
         clip_checkpoint: str | Path = "checkpoints/clip_vitb32_text_nnx.pkl",
         clip_bpe: str | Path = "cache/clip/bpe_simple_vocab_16e6.txt.gz",
         diffusion_steps: int = 10,
@@ -66,11 +65,9 @@ class DiTInferencePolicy:
             self.sim_prompt_map = json.loads(metadata_path.read_text()).get("sim_prompt_map", self.sim_prompt_map)
 
         # Match training normalization; latest/ checkpoints share their parent's stats.
-        if norm_stats_path is None:
-            norm_stats_path = path.parent / "norm_stats.json"
-            if not norm_stats_path.exists() and path.parent.name == "latest":
-                norm_stats_path = path.parent.parent / "norm_stats.json"
-        self.norm_stats_path = Path(norm_stats_path).expanduser().resolve()
+        self.norm_stats_path = path.parent / "norm_stats.json"
+        if not self.norm_stats_path.exists() and path.parent.name == "latest":
+            self.norm_stats_path = path.parent.parent / "norm_stats.json"
         self.norm_stats = load_norm_stats(self.norm_stats_path)
         self.norm_preset = preset_for_backbone(self.model_config.vision_backbone)
         self.embedder = CLIPTextEmbedder(clip_checkpoint, clip_bpe)
@@ -175,10 +172,10 @@ class DiTInferencePolicy:
 class DiTActor:
     """Adapt DiT inference to the evaluator's callable and optional-carry API."""
 
-    def __init__(self, policy: DiTInferencePolicy, *, execute_chunk_dim: int = 15, prefix_length: int = 0) -> None:
+    def __init__(self, policy: DiTInferencePolicy, *, execute_length: int = 15, prefix_length: int = 0) -> None:
         """Configure action slicing and prefix carry for evaluation."""
         assert prefix_length == 0 or prefix_length < policy.max_prefix_length, "Prefix length exceeds training range."
-        self.policy, self.execute_chunk_dim = policy, execute_chunk_dim
+        self.policy, self.execute_length = policy, execute_length
         self.prefix_length = prefix_length
 
     def initialize_carry(self, *, observations: Observation) -> NDArray:
@@ -201,7 +198,7 @@ class DiTActor:
                 the previous executed tail. Required when prefix_length is nonzero.
 
         Returns:
-            Actions of shape (B, execute_chunk_dim, A). With a nonzero prefix_length, returns (actions, carry), where
+            Actions of shape (B, execute_length, A). With a nonzero prefix_length, returns (actions, carry), where
             carry is the last prefix_length executed actions for the next prediction.
         """
         noise = jax.vmap(
@@ -215,7 +212,7 @@ class DiTActor:
             action_prefix=carry if self.prefix_length else None,
             prefix_length=self.prefix_length,
         )
-        executed = actions[:, self.prefix_length : self.prefix_length + self.execute_chunk_dim]
+        executed = actions[:, self.prefix_length : self.prefix_length + self.execute_length]
         if self.prefix_length:
             return executed, executed[:, -self.prefix_length :].copy()
         return executed

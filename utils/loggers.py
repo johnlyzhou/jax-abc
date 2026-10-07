@@ -1,8 +1,10 @@
 import csv
+import dataclasses
 import glob
 import json
 import os
 import secrets
+import subprocess
 import tempfile
 import time
 from datetime import datetime
@@ -10,9 +12,42 @@ from pathlib import Path
 
 import absl.flags as flags
 import ml_collections
+import numpy as np
 import wandb
 
 RUN_METADATA_FILENAME = "run_metadata.json"
+
+
+def jsonable(value: object) -> object:
+    """Convert NumPy values, dataclasses, and paths for JSON output."""
+    if dataclasses.is_dataclass(value):
+        return dataclasses.asdict(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, Path):
+        return str(value)
+    raise TypeError(f"Cannot serialize {type(value)}")
+
+
+def repo_revision() -> dict[str, str | bool | None]:
+    """Record the repository commit and whether it has local changes."""
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, stderr=subprocess.DEVNULL, text=True, timeout=5
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"repo_commit": None, "repo_dirty": None}
+    return {"repo_commit": commit, "repo_dirty": bool(status.strip())}
 
 
 class TrainingLoggers:

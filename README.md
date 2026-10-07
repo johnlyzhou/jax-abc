@@ -181,7 +181,7 @@ of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
 and `step(actions) -> (obs, rewards, terminated, truncated, infos)`. It is a
 chunked vector interface, not a drop-in Gymnasium `Env`: observations always
 have a leading world dimension (including CPU width 1), actions have shape
-`(num_envs, execute_chunk_dim, action_dim)`, and infos are a list of per-world
+`(num_envs, execute_length, action_dim)`, and infos are a list of per-world
 dictionaries. `info["episode"]` contains cumulative progress and final task metrics;
 returned rewards are current task scores, not sums across the chunk. Completion
 is checked after every control action, while policy observations are rendered
@@ -196,7 +196,7 @@ from eval.abc_policy import DiTActor
 from eval.environments import make_env
 from eval.evaluation import EvaluationConfig, aggregate, evaluate
 
-actor_fn = DiTActor(policy, execute_chunk_dim=15, prefix_length=0)
+actor_fn = DiTActor(policy, execute_length=15, prefix_length=0)
 env = make_env(
     task="put_plastic_bottles_in_bin",
     prompt="sim put the plastic bottles in the bin",
@@ -216,7 +216,7 @@ finally:
 
 Pass `video_dir` and `cameras` to `evaluate` to record videos. The evaluator
 accepts any `actor_fn(observations=obs, rng=keys)` returning actions of
-shape `(num_envs, execute_chunk_dim, action_dim)`. `rng` contains one JAX key per
+shape `(num_envs, execute_length, action_dim)`. `rng` contains one JAX key per
 world. Actors need no `.reset()` method, `.seed` attribute, or model metadata.
 
 For stateful actors, pass `carry_init_fn(observations=obs)` to initialize carry
@@ -253,8 +253,8 @@ CUDA_VISIBLE_DEVICES=2 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
   python eval_sim.py \
     --checkpoint checkpoints/abc_dit_xl_200k_nnx.pkl \
     --task put_plastic_bottles_in_bin \
-    --num-worlds 1 --num-chunks 2 --save-video \
-    --output-dir outputs/sim_smoke
+    --num_eval_episodes 1 --num_chunks 2 --save_video \
+    --output_dir outputs/sim_smoke
 ```
 
 Prompt resolution is explicit `--prompt`, then checkpoint `sim_prompt_map`
@@ -264,13 +264,13 @@ Regular local training checkpoints do not currently save a prompt map, so pass
 as in upstream evaluation.
 
 By default physics is sequential CPU MuJoCo. Rendering defaults to MJWarp; use
-`--camera-backend mujoco` for the MuJoCo renderer. Select GPUs through
-`CUDA_VISIBLE_DEVICES`; the runner uses visible device 0. Set `--parallel-worlds N`
+`--camera_backend mujoco` for the MuJoCo renderer. Select GPUs through
+`CUDA_VISIBLE_DEVICES`; the runner uses visible device 0. Set `--parallel_worlds N`
 to step N worlds together with MJWarp physics and one batched JAX inference call.
-The total `--num-worlds` must be divisible by N and rendering must use MJWarp.
+The total `--num_eval_episodes` must be divisible by N and rendering must use MJWarp.
 Both modes are synchronous; asynchronous RTC is not implemented. Inference uses
 10 flow steps, predicts 30 actions, and executes 15 before observing again. The default prefix length is
-zero, matching upstream `--no-rtc`. An explicit `--prefix-length 5` reproduces
+zero, matching upstream `--no-rtc`. An explicit `--prefix_length 5` reproduces
 upstream's historical synchronous executed-action prefix: initialize it from
 the robot state, then use the last five executed actions and skip the prefix
 positions in each prediction. This differs from RTC's upcoming-action prefix
@@ -285,8 +285,8 @@ fallback (120.36 seconds at 15 actions/chunk and 0.034 seconds/action); their
 paper timeout is explicitly marked unspecified. This imports time budgets,
 not a complete paper simulation protocol.
 
-`--num-chunks N` overrides the task budget, preserving short smoke commands.
-Alternatively, `--timeout-seconds S` sets a simulated-time budget; the two flags
+`--num_chunks N` overrides the task budget, preserving short smoke commands.
+Alternatively, `--timeout_seconds S` sets a simulated-time budget; the two flags
 are mutually exclusive. Seconds are converted using the live environment's
 control timestep after reset, excluding reset settling and inference time.
 The runner stops within the final chunk, rounding up to the next action
@@ -294,7 +294,7 @@ boundary (less than one action of overshoot). Each world records its resolved
 horizon, source, and actual simulated duration; the summary also records the
 resolved horizon.
 
-For task evaluation, use at least `--num-worlds 50`, with fixed seeds and
+For task evaluation, use at least `--num_eval_episodes 50`, with fixed seeds and
 protocol across checkpoints. Short smoke
 runs only check integration. `summary.json` includes strict `success_rate`,
 final `mean_reward`, `mean_max_progress`, per-world task metadata and timings,
@@ -304,7 +304,7 @@ configuration, scene-state dumps, per-chunk timings, and repeated per-world hori
 The library evaluator still returns the detailed episode records. Git revision
 is captured when evaluation starts; `repo_dirty` includes staged and unstaged changes to tracked files,
 excluding untracked files. Both revision fields are null if the checkout has no accessible Git metadata.
-Videos are subsampled with `--video-every-n-actions` (default 15); playback is
+Videos are subsampled with `--video_every_n_actions` (default 15); playback is
 approximately real time. Output folders with existing results are rejected.
 Sequential trials reset the robot to its home pose, avoiding upstream's carried-pose
 dependency between trials; summaries record `arm_reset=home_each_trial`.
@@ -321,9 +321,9 @@ CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
     --checkpoint /path/to/checkpoint.pkl \
     --task put_plastic_bottles_in_bin \
     --prompt "sim put the plastic bottles in the bin" \
-    --num-worlds 4 --parallel-worlds 2 --num-chunks 2 --save-video \
+    --num_eval_episodes 4 --parallel_worlds 2 --num_chunks 2 --save_video \
     --randomization '{"bottle_count": 6, "randomize_variants": false, "randomize_scales": false}' \
-    --output-dir outputs/sim_parallel_smoke
+    --output_dir outputs/sim_parallel_smoke
 ```
 
 The upstream environment rejects batches with incompatible geometry, per-step
