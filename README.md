@@ -172,7 +172,7 @@ of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
 
 - `eval/task_configs.py`: task timeout settings and their sources.
 - `eval/environments.py`: upstream CPU/MJWarp adapters, task termination and time-limit resolution.
-- `eval/actor.py`: per-episode sampling streams and executed-action prefix state.
+- `eval/abc_policy.py`: checkpoint loading, inference, per-episode sampling streams, and prefix state.
 - `eval/evaluation.py`: cohort selection, reusable `rollout`/`evaluate`, and metric aggregation.
 - `eval/video.py`: streaming per-world videos and writer cleanup.
 - `eval_sim.py`: CLI validation, component construction, and JSON output.
@@ -192,7 +192,7 @@ slots have terminated or timed out.
 Library use, with an already loaded `JaxInferencePolicy`:
 
 ```python
-from eval.actor import ChunkActor
+from eval.abc_policy import ChunkActor
 from eval.environments import make_env
 from eval.evaluation import EvaluationConfig, aggregate, evaluate
 

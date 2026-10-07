@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from eval.actor import ChunkActor
+from eval.abc_policy import ChunkActor
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import EvaluationConfig, aggregate, evaluate, rollout
 from eval.video import EpisodeVideos

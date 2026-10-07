@@ -6,8 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 from ml_collections import ConfigDict
 
-from eval.abc_policy import JaxInferencePolicy
-from eval.actor import ChunkActor
+from eval.abc_policy import ChunkActor, JaxInferencePolicy
 from eval.environments import ABCBackend, SimulationEnv
 from eval.evaluation import rollout
 from eval.video import VideoRecorder

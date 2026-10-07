@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 
-from eval.actor import ChunkActor
 from eval.environments import make_env
 from eval.evaluation import EvaluationConfig, aggregate, evaluate
 
@@ -166,7 +165,7 @@ def main():
     import abc_sim
     from abc_minimal.sim_env import task_prompt
 
-    from eval.abc_policy import JaxInferencePolicy
+    from eval.abc_policy import ChunkActor, JaxInferencePolicy
 
     policy = JaxInferencePolicy(
         args.checkpoint,
