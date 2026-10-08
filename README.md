@@ -62,8 +62,6 @@ python -m scripts.prepare_real_subset \
 ```
 
 Preparation runs on one machine with parallel download and conversion workers.
-Choose worker counts that leave CPU and memory bandwidth for training and other users.
-Conversion workers disable NumPy huge-page requests by default to avoid allocation stalls.
 Omit `--tasks` to prepare all inventory tasks. `--prepare-only` builds manifests
 without downloading episodes; `--reuse-from` reuses a compatible converted pool.
 Rerunning resumes completed work and retries failures. Outputs are validated
