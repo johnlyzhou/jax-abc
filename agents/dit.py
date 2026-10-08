@@ -122,14 +122,35 @@ class DiTPolicy(nnx.Module):
             return trainable
         return nnx.All(trainable, nnx.Not(PRETRAINED_DINO))
 
-    def gradient_metrics(self, grads):
-        """Measure DINO parameter gradients from the policy loss before clipping."""
-        if not self.config.get("log_dino_grad_norms", True):
-            return {}
-        if self.config.freeze_dino and not self.use_readouts:
+    def _readout_metrics(self, readout_grads: jax.Array) -> dict[str, jax.Array]:
+        """Measure pre-update parameter RMS and gradient L2 norm for each camera's readouts.
+
+        Args:
+            readout_grads: Gradients before clipping, of shape (num_cameras, num_readout_tokens, vit_embed_dim).
+
+        Returns:
+            Scalar float32 metrics keyed by readout_param_rms/camera and readout_grad_norm/camera.
+        """
+        readouts = self.networks["img_backbone"].dinov3_model.readout_tokens.value.astype(jnp.float32)
+        readout_grads = readout_grads.astype(jnp.float32)
+        rms = jnp.sqrt(jnp.mean(jnp.square(readouts), axis=(1, 2)))
+        grad_norms = jnp.sqrt(jnp.sum(jnp.square(readout_grads), axis=(1, 2)))
+        metrics = {}
+        for index, camera in enumerate(self.camera_keys):
+            metrics[f"readout_param_rms/{camera}"] = rms[index]
+            metrics[f"readout_grad_norm/{camera}"] = grad_norms[index]
+        return metrics
+
+    def gradient_metrics(self, grads: nnx.State) -> dict[str, jax.Array]:
+        """Combine readout parameter metrics and policy-loss gradient norms before clipping."""
+        log_dino_grad_norms = self.config.get("log_dino_grad_norms", True)
+        if not self.use_readouts and (not log_dino_grad_norms or self.config.freeze_dino):
             return {}
         backbone = grads["networks"]["img_backbone"]["dinov3_model"]
-        metrics = {"dino_grad_norm/total": optax.global_norm(jax.tree.map(lambda g: g.astype(jnp.float32), backbone))}
+        metrics = self._readout_metrics(backbone["readout_tokens"].value) if self.use_readouts else {}
+        if not log_dino_grad_norms:
+            return metrics
+        metrics["dino_grad_norm/total"] = optax.global_norm(jax.tree.map(lambda g: g.astype(jnp.float32), backbone))
         if not self.config.freeze_dino:
             # Reduce parameter dimensions only, then combine all leaves in each block.
             squared_norms = jnp.zeros((self.config.vit_depth,), dtype=jnp.float32)
