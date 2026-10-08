@@ -5,6 +5,7 @@ import glob
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any
 
 import flax
@@ -362,6 +363,11 @@ def atomic_pickle_dump(value, path):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary_path, path)
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
         if temporary_path is not None and os.path.exists(temporary_path):
             os.unlink(temporary_path)
@@ -391,6 +397,12 @@ def save_latest_trainstate(train_state: TrainState, save_dir: str):
     latest_checkpoint_directory = os.path.join(save_dir, "latest")
     os.makedirs(latest_checkpoint_directory, exist_ok=True)
     save_trainstate(train_state, latest_checkpoint_directory, 0)
+
+
+def save_final_trainstate(train_state: TrainState, save_dir: str | os.PathLike[str], step: int) -> None:
+    """Publish the final full checkpoint before removing the rolling recovery checkpoint."""
+    save_trainstate(train_state, save_dir, step)
+    (Path(save_dir) / "latest" / "checkpoint_0.pkl").unlink(missing_ok=True)
 
 
 def restore_trainstate(train_state: TrainState, restore_path: str, restore_epoch: int):
