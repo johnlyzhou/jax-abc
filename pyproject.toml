@@ -28,6 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff"]
+real-data = ["huggingface-hub", "mcap", "mcap-protobuf-support"]
 
 [tool.setuptools.packages.find]
 where = ["."]

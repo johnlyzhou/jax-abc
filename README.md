@@ -36,17 +36,22 @@ to reuse compilations across runs.
 
 ### Real data
 
+Install the preparation dependencies with `pip install -e '.[real-data]'` and
+make `ffmpeg` and `ffprobe` available on PATH. Authenticate with Hugging Face
+and accept the dataset terms before downloading episodes.
+
 Inspect source sizes before downloading:
 
 ```bash
-python tests/inventory_real_data.py --output cache/real_inventory.json
+python -m scripts.inventory_real_data --output cache/real_inventory.json
 ```
 
 Prepare a bounded, resumable subset using the reference MCAP exporter and
-normalization statistics:
+normalization statistics. `--reference` points to the ABC `export_mcap.py` file;
+its hash is recorded to prevent mixing converter versions:
 
 ```bash
-python -m tests.prepare_real_subset \
+python -m scripts.prepare_real_subset \
     --inventory cache/real_inventory.json \
     --tasks put_the_plastic_bottles_in_the_bin throw_the_plastic_bottles_in_the_bin \
         load_the_plates_into_the_dish_rack turn_the_mug_right_side_up \
@@ -56,10 +61,16 @@ python -m tests.prepare_real_subset \
     --download-workers 8 --conversion-workers 16 --raw-budget-gb 50
 ```
 
+Preparation runs on one machine with parallel download and conversion workers.
+Choose worker counts that leave CPU and memory bandwidth for training and other users.
+Conversion workers disable NumPy huge-page requests by default to avoid allocation stalls.
 Omit `--tasks` to prepare all inventory tasks. `--prepare-only` builds manifests
 without downloading episodes; `--reuse-from` reuses a compatible converted pool.
 Rerunning resumes completed work and retries failures. Outputs are validated
-before publication, and successfully converted raw inputs are removed.
+before publication, and successfully converted raw inputs are removed. Failed
+inputs stay in staging for retry and continue to count against the staging budget.
+Keep `source_manifest.json`, `preparation_config.json`, `episodes.jsonl`, and each
+episode’s `conversion_record.json` to support reuse and recovery.
 
 Train with `--cache_root=data/real_sim_comparable --mixture_preset=real`.
 The root must contain `train_real/`, `val_real/`, and `norm_stats.json`.
