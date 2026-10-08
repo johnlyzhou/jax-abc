@@ -400,7 +400,7 @@ def save_latest_trainstate(train_state: TrainState, save_dir: str):
 
 
 def save_final_trainstate(train_state: TrainState, save_dir: str | os.PathLike[str], step: int) -> None:
-    """Publish the final full checkpoint before removing the rolling recovery checkpoint."""
+    """Save the final full checkpoint and remove the rolling recovery checkpoint safely."""
     save_trainstate(train_state, save_dir, step)
     (Path(save_dir) / "latest" / "checkpoint_0.pkl").unlink(missing_ok=True)
 

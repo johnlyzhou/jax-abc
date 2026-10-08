@@ -60,7 +60,7 @@ flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 10, "Logging interval.")
 flags.DEFINE_integer("validation_interval", 500, "Validation loss interval.")
 flags.DEFINE_integer("latest_checkpoint_interval", 200, "Rolling recovery-checkpoint interval.")
-flags.DEFINE_integer("checkpoint_interval", 0, "Periodic TrainState checkpoint interval; 0 saves only at completion.")
+flags.DEFINE_integer("checkpoint_interval", 0, "Periodic TrainState checkpoint interval.")
 flags.DEFINE_integer("save_interval", 5000, "Model-only snapshot interval.")
 
 flags.DEFINE_string("dino_ckpt", "checkpoints/dinov3_vitb16_nnx.pkl", "Converted DINO checkpoint")
@@ -266,6 +266,7 @@ def main(_):
         smoothing=0.1,
         dynamic_ncols=True,
     ):
+        # Training.
         microbatches = []
         for _ in range(accumulation_steps):
             train_batch, prompts = next(train_iterator)
@@ -275,9 +276,9 @@ def main(_):
         sharded_train_batch = jax.device_put(train_batch, accumulation_sharding)
         train_state, update_info = train_step(train_state, sharded_train_batch)
 
+        # Logging and validation.
         metrics = {}
         if step % FLAGS.log_interval == 0 or step == FLAGS.train_steps:
-            # Synchronize metrics before measuring elapsed time, since JAX dispatch is asynchronous.
             train_metrics = {f"training/{key}": float(value) for key, value in jax.device_get(update_info).items()}
             train_metrics.update(logging.time_metrics(step))
 
@@ -291,21 +292,22 @@ def main(_):
 
         logging.log(metrics, step=step)
 
-        # Save rolling and periodic checkpoints and model exports.
-        if not FLAGS.test and step != FLAGS.train_steps and step % FLAGS.latest_checkpoint_interval == 0:
-            save_latest_trainstate(train_state, FLAGS.save_dir)
-
-        if not FLAGS.test and (
-            step == FLAGS.train_steps or (FLAGS.checkpoint_interval > 0 and step % FLAGS.checkpoint_interval == 0)
-        ):
+        # Checkpointing.
+        if not FLAGS.test:
+            # Rolling recovery checkpoint.
+            if step != FLAGS.train_steps and step % FLAGS.latest_checkpoint_interval == 0:
+                save_latest_trainstate(train_state, FLAGS.save_dir)
+            # Final checkpoint.
             if step == FLAGS.train_steps:
                 save_final_trainstate(train_state, FLAGS.save_dir, step)
-            else:
+            # Periodic checkpoint.
+            elif FLAGS.checkpoint_interval > 0 and step % FLAGS.checkpoint_interval == 0:
                 save_trainstate(train_state, FLAGS.save_dir, step)
 
-        if not FLAGS.test and (step % FLAGS.save_interval == 0 or step == FLAGS.train_steps):
-            train_state.update(agent)
-            save_model(agent, FLAGS.save_dir, step)
+            # Periodic model-only snapshot.
+            if step % FLAGS.save_interval == 0 or step == FLAGS.train_steps:
+                train_state.update(agent)
+                save_model(agent, FLAGS.save_dir, step)
 
     logging.close()
 
