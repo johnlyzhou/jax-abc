@@ -59,8 +59,8 @@ flags.DEFINE_integer("train_steps", 200000, "Number of training steps.")
 flags.DEFINE_integer("log_interval", 10, "Logging interval.")
 flags.DEFINE_integer("validation_interval", 500, "Validation loss interval.")
 flags.DEFINE_integer("latest_checkpoint_interval", 200, "Rolling recovery-checkpoint interval.")
-flags.DEFINE_integer("checkpoint_interval", 5000, "Periodic TrainState checkpoint interval.")
-flags.DEFINE_integer("save_interval", None, "Saving interval for model params.")
+flags.DEFINE_integer("checkpoint_interval", 0, "Periodic TrainState checkpoint interval; 0 disables these saves.")
+flags.DEFINE_integer("save_interval", 5000, "Model-only snapshot interval.")
 
 flags.DEFINE_string("dino_ckpt", "checkpoints/dinov3_vitb16_nnx.pkl", "Converted DINO checkpoint")
 flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Converted CLIP text checkpoint.")
@@ -294,7 +294,11 @@ def main(_):
         if not FLAGS.test and (step % FLAGS.latest_checkpoint_interval == 0 or step == FLAGS.train_steps):
             save_latest_trainstate(train_state, FLAGS.save_dir)
 
-        if not FLAGS.test and (step % FLAGS.checkpoint_interval == 0 or step == FLAGS.train_steps):
+        if (
+            not FLAGS.test
+            and FLAGS.checkpoint_interval > 0
+            and (step % FLAGS.checkpoint_interval == 0 or step == FLAGS.train_steps)
+        ):
             save_trainstate(train_state, FLAGS.save_dir, step)
 
         if not FLAGS.test and (step % FLAGS.save_interval == 0 or step == FLAGS.train_steps):

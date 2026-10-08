@@ -328,8 +328,7 @@ def save_model(model: nnx.Module, save_dir, epoch: int):
         save_dict["model_config"] = model.config.to_dict()
 
     save_path = os.path.join(save_dir, f"params_{epoch}.pkl")
-    with open(save_path, "wb") as f:
-        pickle.dump(save_dict, f)
+    atomic_pickle_dump(save_dict, save_path)
 
     print(f"Saved to {save_path}")
 
