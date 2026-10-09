@@ -8,6 +8,7 @@ import math
 from typing import TYPE_CHECKING
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 from eval.task_configs import TASK_EVAL_CONFIGS, TaskEvalConfig
 
@@ -21,35 +22,40 @@ class EvalHorizon:
     """Resolved budget at the environment's actual control timestep."""
 
     max_steps: int
-    max_chunks: int
     control_dt: float
     timeout_seconds: float | None
     source: str
 
 
-def resolve_horizon(task, control_dt, execute_length, *, num_chunks=None, timeout_seconds=None):
-    """Resolve explicit overrides before task defaults, rounding up to an action.
+def resolve_horizon(
+    task: str,
+    control_dt: float,
+    *,
+    max_steps: int | None = None,
+    timeout_seconds: float | None = None,
+) -> EvalHorizon:
+    """Resolve the episode's control-action budget independently of policy chunking.
 
     Seconds measure simulated control time, excluding reset settling and policy
-    inference. The final chunk may be partial; overshoot is less than one action.
+    inference. Round up to a control action; overshoot is less than one action.
     """
-    if not math.isfinite(control_dt) or control_dt <= 0 or execute_length <= 0:
-        raise ValueError("Control timestep and executed chunk length must be positive")
-    if num_chunks is not None and timeout_seconds is not None:
-        raise ValueError("Specify either num_chunks or timeout_seconds, not both")
+    if not math.isfinite(control_dt) or control_dt <= 0:
+        raise ValueError("Control timestep must be positive")
+    if max_steps is not None and timeout_seconds is not None:
+        raise ValueError("Specify either max_steps or timeout_seconds, not both")
     config = TASK_EVAL_CONFIGS.get(task, TaskEvalConfig())
-    if num_chunks is not None:
-        if num_chunks <= 0:
-            raise ValueError("num_chunks must be positive")
-        return EvalHorizon(num_chunks * execute_length, num_chunks, control_dt, None, "explicit num_chunks")
+    if max_steps is not None:
+        if max_steps <= 0:
+            raise ValueError("max_steps must be positive")
+        return EvalHorizon(max_steps, control_dt, None, "explicit max_steps")
     source = "explicit timeout_seconds" if timeout_seconds is not None else config.source
     timeout_seconds = config.timeout_seconds if timeout_seconds is None else timeout_seconds
     if timeout_seconds is None:
-        return EvalHorizon(config.fallback_chunks * execute_length, config.fallback_chunks, control_dt, None, source)
+        return EvalHorizon(config.fallback_steps, control_dt, None, source)
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("timeout_seconds must be finite and positive")
     max_steps = max(1, math.ceil(timeout_seconds / control_dt - 1e-9))
-    return EvalHorizon(max_steps, math.ceil(max_steps / execute_length), control_dt, timeout_seconds, source)
+    return EvalHorizon(max_steps, control_dt, timeout_seconds, source)
 
 
 def as_numpy(value):
@@ -76,7 +82,8 @@ def world_eval(result, index, per_world_keys):
 class ABCBackend:
     """Wrap the two different simulator APIs (CPU or parallel MJWarp) into a single API with a leading batch axis."""
 
-    def __init__(self, env: SimTaskEnv | BatchedWarpYAMEnv, *, num_envs: int = 1, parallel: bool = False):
+    def __init__(self, env: SimTaskEnv | BatchedWarpYAMEnv, *, num_envs: int = 1, parallel: bool = False) -> None:
+        """Adapt an upstream simulator to batched observations and action stepping."""
         self.env = env
         self.num_envs = num_envs
         self.parallel = parallel
@@ -121,7 +128,7 @@ class ABCBackend:
         }
 
     def observe(self):
-        """Render observations once per action chunk."""
+        """Render the current batched observation."""
         return self._batch(self.env.get_obs() if self.parallel else self.env.obs())
 
     def scores(self, result=None):
@@ -158,15 +165,14 @@ class SimulationEnv:
         backend: ABCBackend,
         *,
         task: str,
-        execute_length: int = 15,
-        num_chunks: int | None = None,
+        max_steps: int | None = None,
         timeout_seconds: float | None = None,
-    ):
+    ) -> None:
+        """Configure per-world episode limits in control actions or simulated seconds."""
         self.backend = backend
         self.num_envs = backend.num_envs
         self.task = task
-        self.execute_length = execute_length
-        self.num_chunks = num_chunks
+        self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
         self.metadata = {
             "timing_scope": "batch" if backend.parallel else "world",
@@ -199,8 +205,7 @@ class SimulationEnv:
         self.horizon = resolve_horizon(
             self.task,
             self.control_dt,
-            self.execute_length,
-            num_chunks=self.num_chunks,
+            max_steps=self.max_steps,
             timeout_seconds=self.timeout_seconds,
         )
         self.terminated = np.zeros(self.num_envs, bool)
@@ -242,19 +247,19 @@ class SimulationEnv:
             for i, s in enumerate(self.scores)
         ]
 
-    def step(self, actions):
-        """Execute a chunk, checking termination and truncation per action.
+    def step(self, actions: ArrayLike) -> tuple[dict, np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+        """Execute an action sequence, checking episode completion after each action.
 
         Terminated worlds return their frozen final reward/info and masked observations. When all worlds are
-        completed, the returned observation is fully masked, which  saves an extra camera render at the end that is
+        completed, the returned observation is fully masked, which saves an extra camera render at the end that is
         unused by the policy. However, terminal images can be retrieved via render().
         """
         if not self._ready or not self.active.any():
             raise RuntimeError("No active worlds, call reset first.")
 
         actions = np.asarray(actions)
-        if actions.ndim != 3 or actions.shape[0] != self.num_envs or actions.shape[1] != self.execute_length:
-            raise ValueError("Actions must have shape (num_envs, execute_length, action_dim).")
+        if actions.ndim != 3 or actions.shape[0] != self.num_envs or actions.shape[1] == 0:
+            raise ValueError("Actions must have shape (num_envs, T, action_dim), with T >= 1.")
 
         for offset in range(actions.shape[1]):
             active = self.active.copy()
@@ -295,10 +300,9 @@ def make_env(
     camera_backend="mjwarp",
     height=168,
     width=224,
-    execute_length=15,
-    num_chunks=None,
-    timeout_seconds=None,
-):
+    max_steps: int | None = None,
+    timeout_seconds: float | None = None,
+) -> SimulationEnv:
     """Build an environment and wrap it in SimulationEnv."""
     import abc_sim
     from abc_minimal.sim_env import SimTaskEnv
@@ -323,7 +327,6 @@ def make_env(
     return SimulationEnv(
         backend,
         task=task,
-        execute_length=execute_length,
-        num_chunks=num_chunks,
+        max_steps=max_steps,
         timeout_seconds=timeout_seconds,
     )

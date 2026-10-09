@@ -190,11 +190,11 @@ of environment stepping and actor calls in `~/jaxrl/utils/evaluation.py`:
 and `step(actions) -> (obs, rewards, terminated, truncated, infos)`. It is a
 chunked vector interface, not a drop-in Gymnasium `Env`: observations always
 have a leading world dimension (including CPU width 1), actions have shape
-`(num_envs, execute_length, action_dim)`, and infos are a list of per-world
+`(num_envs, T, action_dim)` with `T >= 1`, and infos are a list of per-world
 dictionaries. `info["episode"]` contains cumulative progress and final task metrics;
 returned rewards are current task scores, not sums across the chunk. Completion
 is checked after every control action, while policy observations are rendered
-only between chunks. Finished observations are zeroed; final scores stay in info.
+at step boundaries, including the RTC inference lead. Finished observations are zeroed; final scores stay in info.
 No slot automatically resets. The evaluator resets the entire cohort when all
 slots have terminated or timed out.
 
@@ -225,7 +225,8 @@ finally:
 
 Pass `video_dir` and `cameras` to `evaluate` to record videos. The evaluator
 accepts any `actor_fn(observations=obs, rng=keys)` returning actions of
-shape `(num_envs, execute_length, action_dim)`. `rng` contains one JAX key per
+shape `(num_envs, config.execute_length, action_dim)`. Set `EvaluationConfig.execute_length`
+to match the actor (15 by default); the environment does not limit sequence length. `rng` contains one JAX key per
 world. Actors need no `.reset()` method, `.seed` attribute, or model metadata.
 
 For stateful actors, pass `carry_init_fn(observations=obs)` to initialize carry
@@ -254,7 +255,7 @@ Link that directory to the reference checkout's assets, or run with
 the reference checkout directly. Keep the reference revision pinned; the output
 records the local repository commit ID and whether the checkout has uncommitted changes.
 
-Run a two-chunk smoke test on an available GPU, supplying an unused output
+Run a 30-action smoke test on an available GPU, supplying an unused output
 folder:
 
 ```bash
@@ -262,7 +263,7 @@ CUDA_VISIBLE_DEVICES=2 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
   python eval_sim.py \
     --checkpoint checkpoints/abc_dit_xl_200k_nnx.pkl \
     --task put_plastic_bottles_in_bin \
-    --num_eval_episodes 1 --num_chunks 2 --save_video \
+    --num_eval_episodes 1 --max_steps 30 --save_video \
     --output_dir outputs/sim_smoke
 ```
 
@@ -277,24 +278,36 @@ By default physics is sequential CPU MuJoCo. Rendering defaults to MJWarp; use
 `CUDA_VISIBLE_DEVICES`; the runner uses visible device 0. Set `--parallel_worlds N`
 to step N worlds together with MJWarp physics and one batched JAX inference call.
 The total `--num_eval_episodes` must be divisible by N and rendering must use MJWarp.
-Both modes are synchronous; asynchronous RTC is not implemented. Inference uses
-10 flow steps, predicts 30 actions, and executes 15 before observing again. The default prefix length is
-zero, matching upstream `--no-rtc`. An explicit `--prefix_length 5` reproduces
-upstream's historical synchronous executed-action prefix: initialize it from
-the robot state, then use the last five executed actions and skip the prefix
-positions in each prediction. This differs from RTC's upcoming-action prefix
-and is recorded as a synchronous protocol. The wrapper also exposes prefix
-conditioning directly for future RTC integration.
+Both CPU and parallel evaluation default to RTC, matching the reference's
+four-action prefix and four-action inference lead. With `--rtc_prefix_length 4`,
+the evaluator executes 11 of each 15-action chunk, observes, and starts the next
+inference in a worker thread conditioned on the four remaining committed actions.
+Those four actions execute while inference runs. The next prediction's prefix is
+removed before execution; slow inference is awaited at the chunk boundary without
+advancing simulated time. The first prediction is unprefixed. Inference uses 10
+flow steps by default. Summaries record `protocol="rtc"` and the RTC prefix length.
+
+Use `--nortc` to reproduce earlier synchronous evaluations with prefix length zero.
+An explicit `--nortc --prefix_length 5` uses the historical executed-action prefix:
+initialize it from robot state, then condition on the last five executed actions.
+Historical carry and RTC cannot be combined.
+
+For library RTC use, set `EvaluationConfig(rtc_prefix_length=4)` and use a
+stateless actor accepting optional `action_prefix` of shape `(num_envs, P, action_dim)`.
+It must return the next `execute_length` actions after the committed prefix.
+`DiTActor(policy, prefix_length=0)` supports this interface. Library evaluation
+remains synchronous by default; per-action scoring, timeouts, and video cadence
+are shared between both protocols.
 
 Task-specific time budgets live in `eval/task_configs.py`. With neither horizon
 flag supplied, bottles use 120 simulated seconds and dish rack uses 180 seconds,
 following the paper's Appendix G, Table 3. The bottles budget is also mapped to
-the put-bottles scene. Mugs and unlisted tasks retain the reference's 236-chunk
-fallback (120.36 seconds at 15 actions/chunk and 0.034 seconds/action); their
+the put-bottles scene. Mugs and unlisted tasks use a 3,540-action fallback
+(the reference's 236 × 15 actions, or 120.36 seconds at 0.034 seconds/action); their
 paper timeout is explicitly marked unspecified. This imports time budgets,
 not a complete paper simulation protocol.
 
-`--num_chunks N` overrides the task budget, preserving short smoke commands.
+`--max_steps N` overrides the task budget with N control actions, independently of `execute_length`.
 Alternatively, `--timeout_seconds S` sets a simulated-time budget; the two flags
 are mutually exclusive. Seconds are converted using the live environment's
 control timestep after reset, excluding reset settling and inference time.
@@ -330,7 +343,7 @@ CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false MUJOCO_GL=egl \
     --checkpoint /path/to/checkpoint.pkl \
     --task put_plastic_bottles_in_bin \
     --prompt "sim put the plastic bottles in the bin" \
-    --num_eval_episodes 4 --parallel_worlds 2 --num_chunks 2 --save_video \
+    --num_eval_episodes 4 --parallel_worlds 2 --max_steps 30 --save_video \
     --randomization '{"bottle_count": 6, "randomize_variants": false, "randomize_scales": false}' \
     --output_dir outputs/sim_parallel_smoke
 ```
@@ -384,7 +397,7 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 
 - **Task timeouts (2026-10-06):** use the paper's 120-second bottles and
   180-second dish-rack budgets by default. Mugs and unlisted tasks retain the
-  reference's 236-chunk fallback. Explicit chunk or seconds overrides take
+  reference's default budget of 3,540 control actions. Explicit step or seconds overrides take
   precedence; seconds budgets can truncate the final action chunk.
 
 - **Global masked loss (2026-10-01):** normalize by valid action counts across
