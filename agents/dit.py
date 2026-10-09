@@ -48,7 +48,7 @@ class DiTPolicy(nnx.Module):
         backbone_kwargs = {}
         if self.use_readouts:
             backbone_kwargs = dict(
-                cond_embed_dim=config.task_embed_dim,
+                cond_embed_dim=config.task_embed_dim if config.get("dino_language_conditioning", True) else None,
                 num_readout_tokens=config.dino_num_readout_tokens,
                 num_cameras=len(self.camera_keys),
             )
@@ -221,25 +221,31 @@ class DiTPolicy(nnx.Module):
         vision_tokens = vision_tokens + cam_embed[None, :, None, :]
         return einops.rearrange(vision_tokens, "b nc k d -> b (nc k) d")
 
-    def build_vision_tokens(self, images, task_vec_clip=None):
+    def build_vision_tokens(self, images: dict[str, jax.Array], task_vec_clip: jax.Array | None = None) -> jax.Array:
         """Encode images as a sequence of vision tokens.
 
         Args:
             images: dict mapping camera names to ImageNet-normalized images of shape (B, 224, 224, 3).
-            task_vec_clip: pooled task embeddings (B, task_embed_dim), required for conditional DINO.
+            task_vec_clip: Task embeddings of shape (B, task_embed_dim) used when 'dino_language_conditioning' is True.
 
-        Returns: vision tokens of shape (B, num_cameras * queries, hidden_size).
+        Returns:
+            Vision tokens of shape (B, num_cameras * queries, hidden_size).
         """
-        if self.use_readouts and task_vec_clip is None:
-            raise ValueError("Conditional DINO requires task_vec_clip")
+        if not self.config.get("dino_language_conditioning", True):
+            task_vec_clip = None
+        elif self.use_readouts and task_vec_clip is None:
+            raise ValueError("Conditional DINO requires 'task_vec_clip'.")
+
         B = images[self.camera_keys[0]].shape[0]
         num_cameras = len(self.camera_keys)
         if B * num_cameras <= 32:
-            # Fuse small inference batches for better GPU utilization. TODO: should tune for our hardware.
+            # Fuse small inference batches for better GPU utilization.
             all_images = jnp.concatenate([images[cam] for cam in self.camera_keys])
             if self.use_readouts:
                 # Match concatenated images: all examples from camera 0, then camera 1, etc.
-                all_tasks = jnp.concatenate([task_vec_clip] * num_cameras, axis=0)
+                all_tasks = (
+                    jnp.concatenate([task_vec_clip] * num_cameras, axis=0) if task_vec_clip is not None else None
+                )
                 camera_ids = jnp.repeat(jnp.arange(num_cameras), B)
                 all_tokens = self.networks["img_backbone"](all_images, all_tasks, camera_ids)
             else:
@@ -437,6 +443,7 @@ def get_config():
             # Visual encoder.
             vision_backbone="dinov3",  # Visual backbone ("clip", "dinov3", or "conditional_dinov3").
             freeze_dino=False,  # Freeze pretrained DINO components.
+            dino_language_conditioning=True,  # Condition DINO readouts on the language embedding.
             dino_num_readout_tokens=12,  # Number of readout tokens for conditional DINO.
             dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
             dino_remat_policy="nothing_saveable",  # Checkpoint policy for scanned DINO blocks.

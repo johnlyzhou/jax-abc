@@ -364,8 +364,11 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 <a id="conditional-dino-readouts"></a>
 
 - **Conditional DINO readouts (2026-10-06):** opt in with
-  `--agent.vision_backbone=conditional_dinov3`. Projected CLIP conditioning and
-  learned readouts evolve at every DINO layer and attend to all tokens; original
+  `--agent.vision_backbone=conditional_dinov3`. Set `--agent.dino_language_conditioning=False`
+  to omit the DINO language token and its projection while retaining readouts and
+  downstream DiT language conditioning. Language conditioning in DINO defaults to enabled.
+  Projected CLIP conditioning and learned readouts evolve at every DINO layer
+  and attend to all tokens; original
   DINO tokens cannot attend to them. The policy uses only readouts, bypassing the
   reference's final-layer CLS/patch attention pooling while retaining the visual
   projection and camera embeddings. `--agent.dino_num_readout_tokens=12` matches
