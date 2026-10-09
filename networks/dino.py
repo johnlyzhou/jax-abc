@@ -246,7 +246,7 @@ class DinoVisionTransformer(nnx.Module):
 
 
 class ConditionalDinoVisionTransformer(DinoVisionTransformer):
-    """DINO with one-way conditioning and readout tokens."""
+    """DINO with readouts and optional one-way conditioning; cond_embed_dim=None omits the projection."""
 
     def __init__(
         self,
@@ -254,7 +254,7 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         depth: int,
         num_heads: int,
         rngs: nnx.Rngs,
-        cond_embed_dim: int,
+        cond_embed_dim: int | None = None,
         num_readout_tokens: int = 12,
         remat_policy: str | None = None,
         num_cameras: int = 1,
@@ -263,33 +263,49 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         self.num_readout_tokens = num_readout_tokens
         self.num_cameras = num_cameras
         self.cond_embed_dim = cond_embed_dim
-        self.cond_proj = Linear(cond_embed_dim, embed_dim, rngs=rngs)
+        self.cond_proj = Linear(cond_embed_dim, embed_dim, rngs=rngs) if cond_embed_dim is not None else None
         token_init = nnx.initializers.normal(stddev=0.02)
         self.readout_tokens = nnx.Param(token_init(rngs.params(), (num_cameras, num_readout_tokens, embed_dim)))
 
-    def encode_tokens(self, images, cond_tokens, camera_ids: int | jax.Array | None = None):
-        """Return normalized [CLS, readouts, patches] for conditioning inputs [B, D] or [B, T, D].
+    def encode_tokens(
+        self,
+        images: jax.Array,
+        cond_tokens: jax.Array | None = None,
+        camera_ids: int | jax.Array | None = None,
+    ) -> jax.Array:
+        """Return normalized [CLS, readouts, patches] with optional conditioning.
 
         Token order is [CLS, storage, conditioning, readout tokens, patches]. Conditioning and readout tokens
         attend to all other tokens and evolve jointly, whereas image tokens attend only to other image tokens.
-        Uses camera_ids to select learned per-camera readouts using a scalar camera index or one index per image [B].
-        """
 
-        if cond_tokens.ndim == 2:
-            cond_tokens = cond_tokens[:, None, :]
+        Args:
+            images: Images of shape (B, H, W, 3).
+            cond_tokens: Conditioning of shape (B, D) or (B, T, D), or None to omit conditioning tokens.
+            camera_ids: Scalar camera index or indices of shape (B,). Defaults to camera 0 for a single camera.
+
+        Returns:
+            Tokens of shape (B, 1 + num_readout_tokens + num_patches, embed_dim).
+        """
         if camera_ids is None and self.num_cameras != 1:
             raise ValueError("camera_ids is required for multi-camera readouts")
         camera_ids = 0 if camera_ids is None else camera_ids
         camera_ids = jnp.broadcast_to(jnp.asarray(camera_ids, dtype=jnp.int32), (images.shape[0],))
 
         visual, rope = self._embed_image_tokens(images)
+        if cond_tokens is None:
+            cond_tokens = visual[:, :0]
+        elif cond_tokens.ndim == 2:
+            cond_tokens = self.cond_proj(cond_tokens[:, None, :])
+        else:
+            cond_tokens = self.cond_proj(cond_tokens)
+
         cond_start = 1 + self.N_STORAGE_TOKENS
         readout_start = cond_start + cond_tokens.shape[1]
         patch_start = readout_start + self.num_readout_tokens
         x = jnp.concatenate(
             [
                 visual[:, :cond_start],
-                self.cond_proj(cond_tokens),
+                cond_tokens,
                 self.readout_tokens.value[camera_ids],
                 visual[:, cond_start:],
             ],
@@ -297,13 +313,19 @@ class ConditionalDinoVisionTransformer(DinoVisionTransformer):
         )
         positions = jnp.arange(x.shape[1])
         is_cond = (positions >= cond_start) & (positions < patch_start)
-        mask = (is_cond[:, None] | ~is_cond[None, :])[None, None, :, :]  # Only conditioning can attend to itself.
+        # Visual tokens cannot attend to conditioning or readouts.
+        mask = (is_cond[:, None] | ~is_cond[None, :])[None, None, :, :]
         x = self.forward_blocks(x, rope, mask=mask)
         # Drop storage and conditioning tokens.
         return jnp.concatenate([x[:, :1], x[:, readout_start:]], axis=1)
 
-    def encode_readout_tokens(self, images, conditioning_tokens, camera_ids: int | jax.Array | None = None):
-        """Return normalized readout features for the supplied conditioning tokens."""
+    def encode_readout_tokens(
+        self,
+        images: jax.Array,
+        conditioning_tokens: jax.Array | None = None,
+        camera_ids: int | jax.Array | None = None,
+    ) -> jax.Array:
+        """Return features of shape (B, num_readout_tokens, embed_dim), optionally conditioned on tokens."""
         return self.encode_tokens(images, conditioning_tokens, camera_ids)[:, 1 : 1 + self.num_readout_tokens]
 
 
@@ -348,7 +370,7 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
         num_heads: int,
         rngs: nnx.Rngs,
         *,
-        cond_embed_dim: int,
+        cond_embed_dim: int | None = None,
         num_readout_tokens: int = 12,
         remat_policy: str | None = None,
         num_cameras: int = 1,
@@ -365,7 +387,12 @@ class ConditionalDinoVisionBackbone(DinoVisionBackbone):
         )
         self.bfloat16 = False
 
-    def __call__(self, images, conditioning_tokens, camera_ids=None):
-        """Return readout features for images and conditioning inputs [B, D] or [B, T, D]."""
+    def __call__(
+        self,
+        images: jax.Array,
+        conditioning_tokens: jax.Array | None = None,
+        camera_ids: int | jax.Array | None = None,
+    ) -> jax.Array:
+        """Return readout features with optional conditioning of shape (B, D) or (B, T, D)."""
         tokens = self.dinov3_model.encode_readout_tokens(images, conditioning_tokens, camera_ids)
         return tokens.astype(jnp.float32) if self.bfloat16 else tokens
