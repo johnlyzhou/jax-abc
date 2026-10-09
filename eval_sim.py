@@ -1,4 +1,4 @@
-"""Run synchronous ABC simulation evaluation on CPU MuJoCo or parallel MJWarp."""
+"""Run ABC simulation evaluation with RTC or synchronous action chunks on CPU MuJoCo or parallel MJWarp."""
 
 import json
 import os
@@ -21,12 +21,14 @@ flags.DEFINE_string("clip_bpe", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP
 
 flags.DEFINE_integer("execute_length", 15, "Number of actions executed per prediction.")
 flags.DEFINE_integer("prefix_length", 0, "Number of historical executed actions used for prefix conditioning.")
+flags.DEFINE_bool("rtc", True, "Overlap inference with execution of committed future actions.")
+flags.DEFINE_integer("rtc_prefix_length", 4, "Number of committed actions and inference lead steps for RTC.")
 flags.DEFINE_integer("diffusion_steps", 10, "Number of diffusion sampling steps.")
 flags.DEFINE_integer("policy_seed", 0, "Policy initialization and sampling seed.")
 
 flags.DEFINE_integer("num_eval_episodes", 50, "Number of evaluation episodes.")
 flags.DEFINE_integer("parallel_worlds", 0, "Number of parallel MJWarp worlds, 0 uses sequential CPU physics.")
-flags.DEFINE_integer("num_chunks", None, "Override the task timeout with an action-chunk budget.")
+flags.DEFINE_integer("max_steps", None, "Override the task timeout with a control-action budget.")
 flags.DEFINE_float("timeout_seconds", None, "Override the task timeout in simulated seconds.")
 flags.DEFINE_string("output_dir", None, "Directory for evaluation summary and videos.", required=True)
 flags.DEFINE_integer("seed", 20260511, "Simulation scene seed.")
@@ -38,7 +40,7 @@ flags.DEFINE_integer("camera_width", 224, "Camera image width.")
 flags.DEFINE_bool("save_video", False, "Record evaluation videos.")
 flags.DEFINE_integer("video_every_n_actions", 15, "Number of actions between recorded video frames.")
 
-flags.mark_flags_as_mutual_exclusive(["num_chunks", "timeout_seconds"], required=False)
+flags.mark_flags_as_mutual_exclusive(["max_steps", "timeout_seconds"], required=False)
 
 
 def write_summary(out, args, policy, worlds, physics, revision):
@@ -51,7 +53,7 @@ def write_summary(out, args, policy, worlds, physics, revision):
         "source_step": policy.source_step,
         "task": args.task,
         "prompt": args.prompt,
-        "protocol": "synchronous",
+        "protocol": "rtc" if args.rtc else "synchronous",
         "arm_reset": "upstream_batch_reset" if args.parallel_worlds else "home_each_trial",
         "config": {
             key: getattr(args, key)
@@ -68,6 +70,8 @@ def write_summary(out, args, policy, worlds, physics, revision):
         "resolved_horizon": worlds[0]["horizon"],
         **aggregate(episodes),
     }
+    if args.rtc:
+        summary["config"]["rtc_prefix_length"] = args.rtc_prefix_length
     if args.randomization:
         summary["config"]["randomization"] = json.loads(args.randomization)
     temporary = out / "summary.json.tmp"
@@ -94,6 +98,11 @@ def main(_: list[str]) -> None:
         raise FileExistsError(f"Evaluation outputs already exist in {out}")
     revision = repo_revision()
 
+    if FLAGS.rtc and FLAGS.prefix_length:
+        raise ValueError("Use --nortc for historical prefix_length conditioning")
+    if FLAGS.rtc and FLAGS.rtc_prefix_length <= 0:
+        raise ValueError("rtc_prefix_length must be positive; use --nortc to disable RTC")
+
     # Collect episode, scene randomization, and video settings.
     randomization = json.loads(FLAGS.randomization) if FLAGS.randomization else None
     if FLAGS.randomization and not isinstance(randomization, dict):
@@ -103,6 +112,8 @@ def main(_: list[str]) -> None:
         seed=FLAGS.seed,
         randomization=randomization,
         video_every_n_actions=FLAGS.video_every_n_actions,
+        rtc_prefix_length=FLAGS.rtc_prefix_length if FLAGS.rtc else 0,
+        execute_length=FLAGS.execute_length,
     )
 
     # Load the inference policy and configure action execution and prefix carry.
@@ -127,17 +138,17 @@ def main(_: list[str]) -> None:
         camera_backend=FLAGS.camera_backend,
         height=FLAGS.camera_height,
         width=FLAGS.camera_width,
-        execute_length=FLAGS.execute_length,
-        num_chunks=FLAGS.num_chunks,
+        max_steps=FLAGS.max_steps,
         timeout_seconds=FLAGS.timeout_seconds,
     )
 
     # Evaluate the requested episodes and release the environment even if evaluation fails.
-    progress_print_fn = lambda start, chunk, active, size, infer_s: print(
-        f"batch={start} chunk={chunk} active={active}/{size} infer_s={infer_s:.3f}", flush=True
-    )
+    def progress_print_fn(start: int, chunk: int, active: int, size: int, infer_s: float) -> None:
+        print(f"batch={start} chunk={chunk} active={active}/{size} infer_s={infer_s:.3f}", flush=True)
+
     try:
-        print(f"task={FLAGS.task} prompt={FLAGS.prompt!r} protocol=synchronous prefix={FLAGS.prefix_length}")
+        protocol = "rtc" if FLAGS.rtc else "synchronous"
+        print(f"task={FLAGS.task} prompt={FLAGS.prompt!r} protocol={protocol}")
         worlds = evaluate(
             actor,
             env,

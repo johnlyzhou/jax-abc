@@ -176,6 +176,7 @@ class DiTActor:
         """Configure action slicing and prefix carry for evaluation."""
         assert prefix_length == 0 or prefix_length < policy.max_prefix_length, "Prefix length exceeds training range."
         assert prefix_length <= execute_length, "Prefix length exceeds executed chunk length."
+        assert prefix_length + execute_length <= policy.chunk_length, "Prediction is shorter than executed chunk."
         self.policy, self.execute_length = policy, execute_length
         self.prefix_length = prefix_length
 
@@ -189,6 +190,7 @@ class DiTActor:
         observations: Observation,
         rng: jax.Array,
         carry: NDArray | jax.Array | None = None,
+        action_prefix: NDArray | None = None,
     ) -> NDArray[np.float32] | tuple[NDArray[np.float32], NDArray[np.float32]]:
         """Sample a prediction and return only the actions to execute.
 
@@ -197,11 +199,21 @@ class DiTActor:
             rng: One JAX sampling key per world.
             carry: Action prefix of shape (B, prefix_length, A). Initially supplied by initialize_carry, then taken from
                 the previous executed tail. Required when prefix_length is nonzero.
+            action_prefix: Committed future actions of shape (B, P, A) for RTC. Used with prefix_length=0; the
+                returned actions begin after these P actions. Omit on the first RTC prediction.
 
         Returns:
             Actions of shape (B, execute_length, A). With a nonzero prefix_length, returns (actions, carry), where
             carry is the last prefix_length executed actions for the next prediction.
         """
+        prefix_length = self.prefix_length
+        if action_prefix is not None:
+            assert not self.prefix_length, "RTC and historical prefix carry cannot be combined."
+            prefix_length = action_prefix.shape[1]
+            assert prefix_length < self.policy.max_prefix_length, "Prefix length exceeds training range."
+            assert prefix_length + self.execute_length <= self.policy.chunk_length, "Prediction is too short."
+        else:
+            action_prefix = carry
         noise = jax.vmap(
             lambda key: jax.random.normal(
                 key, (self.policy.chunk_length, self.policy.action_dim), dtype=jax.numpy.float32
@@ -210,10 +222,10 @@ class DiTActor:
         actions = self.policy.infer(
             observations,
             noise=np.asarray(jax.device_get(noise)),
-            action_prefix=carry if self.prefix_length else None,
-            prefix_length=self.prefix_length,
+            action_prefix=action_prefix,
+            prefix_length=prefix_length,
         )
-        executed = actions[:, self.prefix_length : self.prefix_length + self.execute_length]
+        executed = actions[:, prefix_length : prefix_length + self.execute_length]
         if self.prefix_length:
             return executed, executed[:, -self.prefix_length :].copy()
         return executed
