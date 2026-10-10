@@ -1,10 +1,4 @@
-"""Local task evaluation configurations for canonical ABC simulator task names.
-
-Paper source: https://arxiv.org/html/2606.27375v1#A7 (Table 3).
-These are timeout settings, not a claim to reproduce the full paper protocol.
-The paper's bottles rubric is also applied to the put-bottles simulation scene.
-Mugs and unlisted tasks retain the reference runner's 3,540-action fallback.
-"""
+"""Task evaluation configs for ABC simulator task names."""
 
 from dataclasses import dataclass
 
