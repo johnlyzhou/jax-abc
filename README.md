@@ -511,23 +511,9 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 
 ### New features
 
-<a id="conditional-dino-readouts"></a>
-
-- **Conditional DINO readouts (2026-10-06):** opt in with
-  `--agent.vision_backbone=conditional_dinov3`. Set `--agent.dino_language_conditioning=False`
-  to omit the DINO language token and its projection while retaining readouts and
-  downstream DiT language conditioning. Language conditioning in DINO defaults to enabled.
-  Projected CLIP conditioning and learned readouts evolve at every DINO layer
-  and attend to all tokens; original
-  DINO tokens cannot attend to them. The policy uses only readouts, bypassing the
-  reference's final-layer CLS/patch attention pooling while retaining the visual
-  projection and camera embeddings. `--agent.dino_num_readout_tokens=12` matches
-  the reference's default 12 pooled tokens per camera. Plain `dinov3` remains the
-  default architecture.
 - **Optional DINO freezing (2026-10-06):** `--agent.freeze_dino=True` excludes
   pretrained DINO parameters from differentiation and optimizer state/updates.
-  Conditional readouts and `cond_proj` remain trainable, with gradients flowing
-  through the frozen blocks. Freezing is disabled by default.
+  Attention pooling and the rest of the policy remain trainable. Freezing is disabled by default.
 
 ### Intentional changes from the reference
 
@@ -553,19 +539,17 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 - **Simulation resets (2026-10-06):** reset the robot to its home pose for each
   trial, removing upstream evaluation's carried-pose dependency between trials.
 - **Pretrained/scratch learning rates (2026-10-06):** apply `vision_lr_scale`
-  only to pretrained DINO components. New readout tokens and `cond_proj` use the
-  full `learning_rate`, along with the rest of the policy. The reference groups
-  the entire image backbone together for learning-rate scaling.
+  only to pretrained DINO components. Attention pooling and the rest of the policy
+  use the full `learning_rate`.
 - **Weight-decay exclusions (2026-10-06):** the reference applies one AdamW
   weight-decay setting without parameter-type exclusions. Here, an Optax mask
   uses the configurable `weight_decay_mask` regex, which defaults to
   `.*/(bias|scale|gamma)`, excluding biases, NNX normalization scales,
   and LayerScale gamma. Other trainable parameters,
-  including kernels, CLS/storage/mask tokens, pooling queries, camera embeddings,
-  and [readout tokens](#conditional-dino-readouts), receive decay. An empty regex
-  restores decay on all trainable parameters. This replaces the earlier
+  including kernels, CLS/storage/mask tokens, pooling queries, and camera embeddings,
+  receive decay. An empty regex restores decay on all trainable parameters. This replaces the earlier
   `decay_kernel_only` option and changes the default optimization recipe for
-  plain DINO as well as conditional DINO.
+  DINO.
 
 ### Numerical parity and rounding differences
 
