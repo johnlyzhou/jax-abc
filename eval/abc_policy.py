@@ -192,23 +192,21 @@ class DiTActor:
         carry: NDArray | jax.Array | None = None,
         action_prefix: NDArray | None = None,
     ) -> NDArray[np.float32] | tuple[NDArray[np.float32], NDArray[np.float32]]:
-        """Sample a prediction and return only the actions to execute.
+        """Sample actions with optional executed or to-be-executed action prefix conditioning.
 
         Args:
             observations: Batched robot states, camera images, and task prompts.
             rng: One JAX sampling key per world.
-            carry: Action prefix of shape (B, prefix_length, A). Initially supplied by initialize_carry, then taken from
-                the previous executed tail. Required when prefix_length is nonzero.
-            action_prefix: Committed future actions of shape (B, P, A) for RTC. Used with prefix_length=0; the
-                returned actions begin after these P actions. Omit on the first RTC prediction.
+            carry: Executed action prefix of shape (B, prefix_length, A), set by 'initialize_carry' on the first step.
+            action_prefix: Committed but not yet executed action prefix of shape (B, P, A) for RTC.
 
         Returns:
-            Actions of shape (B, execute_length, A). With a nonzero prefix_length, returns (actions, carry), where
-            carry is the last prefix_length executed actions for the next prediction.
+            Actions of shape (B, execute_length, A). When self.prefix_length > 0, returns (actions, carry), where
+            carry is the last prefix_length actions to be executed.
         """
         prefix_length = self.prefix_length
         if action_prefix is not None:
-            assert not self.prefix_length, "RTC and historical prefix carry cannot be combined."
+            assert not self.prefix_length, "RTC and carry-based prefix conditioning cannot be combined."
             prefix_length = action_prefix.shape[1]
             assert prefix_length < self.policy.max_prefix_length, "Prefix length exceeds training range."
             assert prefix_length + self.execute_length <= self.policy.chunk_length, "Prediction is too short."
