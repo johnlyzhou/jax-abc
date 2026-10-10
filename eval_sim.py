@@ -21,8 +21,8 @@ flags.DEFINE_string("clip_bpe", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP
 
 flags.DEFINE_integer("execute_length", 15, "Number of actions executed per prediction.")
 flags.DEFINE_integer("prefix_length", 0, "Number of historical executed actions used for prefix conditioning.")
-flags.DEFINE_bool("rtc", True, "Overlap inference with execution of committed future actions.")
-flags.DEFINE_integer("rtc_prefix_length", 4, "Number of committed actions and inference lead steps for RTC.")
+flags.DEFINE_bool("rtc", True, "Enable real-time chunking (RTC) during inference.")
+flags.DEFINE_integer("rtc_prefix_length", 4, "Number of committed actions to use as a prefix.")
 flags.DEFINE_integer("diffusion_steps", 10, "Number of diffusion sampling steps.")
 flags.DEFINE_integer("policy_seed", 0, "Policy initialization and sampling seed.")
 
@@ -77,7 +77,7 @@ def write_summary(out, args, policy, worlds, physics, revision):
     temporary = out / "summary.json.tmp"
     temporary.write_text(json.dumps(summary, default=jsonable, indent=2) + "\n")
     temporary.replace(out / "summary.json")
-    print(f"success_rate={summary['success_rate']}; wrote {out / 'summary.json'}", flush=True)
+    print(f"Success rate = {summary['success_rate']}, wrote to {out / 'summary.json'}", flush=True)
     return summary
 
 
@@ -98,10 +98,8 @@ def main(_: list[str]) -> None:
         raise FileExistsError(f"Evaluation outputs already exist in {out}")
     revision = repo_revision()
 
-    if FLAGS.rtc and FLAGS.prefix_length:
-        raise ValueError("Use --nortc for historical prefix_length conditioning")
-    if FLAGS.rtc and FLAGS.rtc_prefix_length <= 0:
-        raise ValueError("rtc_prefix_length must be positive; use --nortc to disable RTC")
+    if FLAGS.rtc and FLAGS.rtc_prefix_length == 0:
+        raise ValueError("RTC prefix length must be positive.")
 
     # Collect episode, scene randomization, and video settings.
     randomization = json.loads(FLAGS.randomization) if FLAGS.randomization else None
@@ -147,8 +145,7 @@ def main(_: list[str]) -> None:
         print(f"batch={start} chunk={chunk} active={active}/{size} infer_s={infer_s:.3f}", flush=True)
 
     try:
-        protocol = "rtc" if FLAGS.rtc else "synchronous"
-        print(f"task={FLAGS.task} prompt={FLAGS.prompt!r} protocol={protocol}")
+        print(f"Task = {FLAGS.task}, prompt={FLAGS.prompt!r}, protocol={'rtc' if FLAGS.rtc else 'synchronous'}")
         worlds = evaluate(
             actor,
             env,
