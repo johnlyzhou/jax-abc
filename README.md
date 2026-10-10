@@ -325,23 +325,11 @@ MUJOCO_GL=egl \
 
 Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree/6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0).
 
-### New features
+### Training differences
 
 - **Optional DINO freezing (2026-10-06):** `--agent.freeze_dino=True` excludes
   pretrained DINO parameters from differentiation and optimizer state/updates.
   Attention pooling and the rest of the policy remain trainable. Freezing is disabled by default.
-
-### Intentional changes from the reference
-
-- **Evaluation noise streams (2026-10-06):** sequential and parallel trials use
-  separate streams keyed by policy seed and world index. Unlike the reference
-  sequential loop, early completion cannot change later trials' policy noise.
-
-- **Task timeouts (2026-10-06):** use the paper's 120-second bottles and
-  180-second dish-rack budgets by default. Mugs and unlisted tasks retain the
-  reference's default budget of 3,540 control actions. Explicit step or seconds overrides take
-  precedence, and seconds budgets can truncate the final action chunk.
-
 - **Global masked loss (2026-10-01):** normalize by valid action counts across
   all GPUs and accumulation microbatches. Torch DDP averages locally normalized
   losses, so results differ when ranks have unequal valid counts.
@@ -352,8 +340,6 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
   and ignore its weights during conversion. This avoids optimizer state or
   weight decay for unused parameters with zero JAX gradients. DINO stays trainable
   by default.
-- **Simulation resets (2026-10-06):** reset the robot to its home pose for each
-  trial, removing upstream evaluation's carried-pose dependency between trials.
 - **Pretrained/scratch learning rates (2026-10-06):** apply `vision_lr_scale`
   only to pretrained DINO components. Attention pooling and the rest of the policy
   use the full `learning_rate`.
@@ -367,9 +353,21 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
   `decay_kernel_only` option and changes the default optimization recipe for
   DINO.
 
-### Numerical parity and rounding differences
+### Evaluation differences
 
-This documents precision fixes and remaining backend differences between JAX and PyTorch.
+- **Evaluation noise streams (2026-10-06):** sequential and parallel trials use
+  separate streams keyed by policy seed and world index. Unlike the reference
+  sequential loop, early completion cannot change later trials' policy noise.
+- **Task timeouts (2026-10-06):** use the paper's 120-second bottles and
+  180-second dish-rack budgets by default. Mugs and unlisted tasks retain the
+  reference's default budget of 3,540 control actions. Explicit step or seconds overrides take
+  precedence, and seconds budgets can truncate the final action chunk.
+- **Simulation resets (2026-10-06):** reset the robot to its home pose for each
+  trial, removing upstream evaluation's carried-pose dependency between trials.
+
+### Numerical differences
+
+These precision fixes and backend differences affect model computations in both training and inference.
 
 - **GELU:** compute intermediates in at least FP32 before casting back, matching
   Torch CUDA's precision policy. JAX's exact GELU uses `erfc` while Torch uses
