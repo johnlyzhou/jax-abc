@@ -31,7 +31,7 @@ export PYTHONPATH="$ABC_REFERENCE${PYTHONPATH:+:$PYTHONPATH}"
 | Policy normalization statistics | `norm_stats.json` beside each converted policy | Loaded automatically |
 | Training dataset | `data/` | `--cache_root` |
 | Training normalization statistics | `data/norm_stats.json` | Loaded from the dataset root for fresh training |
-| Operator label map | `data/real_full/operator_label_map.json` | `--prompt.operator_label_map_path` |
+| Operator label map | `/home/data/abc/real_full/operator_label_map.json` | `--prompt.operator_label_map_path` |
 
 - Encoder and dataset paths are defaults, while policy and operator-map paths are examples.
 - Released policies include their trained DINO backbone and require separate CLIP text weights and vocabulary.
@@ -106,7 +106,7 @@ python -m scripts.prepare_real_subset \
     --inventory cache/real_inventory.json \
     --tasks put_the_plastic_bottles_in_the_bin throw_the_plastic_bottles_in_the_bin \
         load_the_plates_into_the_dish_rack turn_the_mug_right_side_up \
-    --output data/real_full --scratch cache/real_subset_staging \
+    --output /home/data/abc/real_full --scratch cache/real_subset_staging \
     --reference "$ABC_REFERENCE/scripts/export_mcap.py" \
     --norm-stats data/norm_stats.json
 ```
@@ -120,8 +120,8 @@ Build the operator label map when using operator conditioning:
 
 ```bash
 python "$ABC_REFERENCE/scripts/build_operator_label_map.py" \
-    --roots data/real_full/train_real \
-    --out data/real_full/operator_label_map.json
+    --roots /home/data/abc/real_full/train_real \
+    --out /home/data/abc/real_full/operator_label_map.json
 ```
 
 For simulation evaluation, install task assets into the reference checkout used by `PYTHONPATH`:
@@ -157,9 +157,9 @@ Useful options:
 Enable operator and subtask labels with 20% conditioning probability:
 
 ```bash
-python main_dit.py --cache_root=data/real_full --mixture_preset=real \
+python main_dit.py --cache_root=/home/data/abc/real_full --mixture_preset=real \
     --prompt.use_operator_id_as_prompt=True \
-    --prompt.operator_label_map_path=data/real_full/operator_label_map.json \
+    --prompt.operator_label_map_path=/home/data/abc/real_full/operator_label_map.json \
     --prompt.operator_dropout_prob=0.8 \
     --prompt.use_subtask_as_prompt=True \
     --prompt.subtask_dropout_prob=0.8
@@ -200,14 +200,17 @@ python main_dit.py \
 
 ### Full-scale pretraining
 
-- The `full` preset combines `real_full/train_real` and `train_sim` under `data`, with all 24 released sim tasks.
+The local shared dataset lives at `/home/data/abc`, readable by all users and
+writable only by its owner. Compatibility symlinks remain under `data/`.
+
+- The `full` preset combines `real_full/train_real` and `train_sim` under `/home/data/abc`, with all 24 released sim tasks.
 - Sampling is uniform over usable training chunk starts, roughly 9:1 real-to-sim without task balancing.
-- Validation uses each pool separately, with shared normalization from `data/norm_stats.json`.
+- Validation uses each pool separately, with shared normalization from `/home/data/abc/norm_stats.json`.
 - Build the operator map using the setup command above.
 
 ```bash
 python main_dit.py \
-    --cache_root=data --mixture_preset=full \
+    --cache_root=/home/data/abc --mixture_preset=full \
     --run_group=ABC130kFullPretrain200k --seed=0 \
     --train_steps=200000 --batch_size=4608 --batch_size_per_device=128 \
     --agent.vision_backbone=dinov3 --agent.freeze_dino=False \
@@ -218,7 +221,7 @@ python main_dit.py \
     --agent.max_grad_norm=10 --mask_state_ratio=0.1 \
     --agent.max_action_prefix=8 --agent.p_prefix_cond=1.0 --agent.prefix_noise_scale=0.0 \
     --prompt.use_operator_id_as_prompt=True \
-    --prompt.operator_label_map_path=data/real_full/operator_label_map.json \
+    --prompt.operator_label_map_path=/home/data/abc/real_full/operator_label_map.json \
     --prompt.operator_prompting_mode=text_indexed --prompt.operator_dropout_prob=0.8 \
     --prompt.use_subtask_as_prompt=True --prompt.subtask_mode=replace \
     --prompt.subtask_dropout_prob=0.8 \
