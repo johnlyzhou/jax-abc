@@ -1,6 +1,9 @@
+"""Train ABC-DiT with native ABC data loading and JAX gradient accumulation."""
+
 import json
 import os
 import pickle
+from dataclasses import asdict
 from pathlib import Path
 
 # Limit threads and memory per worker: glibc holds memory even when the dataloader workers free it, leading to OOMs.
@@ -18,7 +21,7 @@ import jax
 import ml_collections
 import torch
 import tqdm
-from abc_minimal.config import MixtureComponent
+from abc_minimal.config import PromptConfig as ABCPromptConfig
 from abc_minimal.config import TrainConfig as ABCTrainConfig
 from abc_minimal.preprocess import load_norm_stats
 from absl import app, flags
@@ -29,7 +32,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from ml_collections import config_flags
 
 from agents.dit import DiTPolicy
-from datasets.abc_utils import make_dataloaders
+from datasets.abc_utils import MIXTURE_PRESETS, ABCDataLoader, DataMixture, make_dataloaders
 from networks.clip import CLIPTextEmbedder
 from utils.loggers import setup_training_logging
 from utils.nnx_utils import load_pretrained_params
@@ -67,16 +70,19 @@ flags.DEFINE_string("dino_ckpt", "checkpoints/dinov3_vitb16_nnx.pkl", "Converted
 flags.DEFINE_string("clip_ckpt", "checkpoints/clip_vitb32_text_nnx.pkl", "Converted CLIP text checkpoint.")
 flags.DEFINE_string("clip_bpe_path", "cache/clip/bpe_simple_vocab_16e6.txt.gz", "CLIP BPE vocabulary path.")
 
-flags.DEFINE_integer("batch_size", 4096, "Global batch size per optimizer update, including accumulation.")
+flags.DEFINE_integer("batch_size", 4608, "Global batch size per optimizer update, including accumulation.")
 flags.DEFINE_integer("batch_size_per_device", 128, "Microbatch size per GPU.")
 flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
-flags.DEFINE_enum("mixture_preset", "bottles", ["bottles", "tshirt", "sim_task", "real"], "ABC dataset mixture.")
+flags.DEFINE_enum(
+    "mixture_preset", DataMixture.BOTTLES.value, [mixture.value for mixture in DataMixture], "ABC dataset mixture."
+)
 flags.DEFINE_float("mask_state_ratio", 0.1, "Probability of masking proprioceptive state during training.")
 
 config_flags.DEFINE_config_file("agent", "agents/dit.py", lock_config=False)
+config_flags.DEFINE_config_dict("prompt", ml_collections.ConfigDict(asdict(ABCPromptConfig())))
 
 
 def prepare_dataset(
@@ -87,14 +93,15 @@ def prepare_dataset(
     train_steps: int,
     seed: int,
     num_workers: int = 0,
-    mixture_preset: str = "bottles",
+    mixture_preset: str = DataMixture.BOTTLES.value,
     val_batches: int = 4,
     mask_state_ratio: float = 0.1,
     resume_step: int = 0,
     norm_stats: dict | None = None,
-):
+    prompt_config: ABCPromptConfig | None = None,
+) -> tuple[ABCDataLoader, dict[str, ABCDataLoader], dict]:
     """Build ABC train/validation loaders and return their shared normalization stats."""
-
+    preset = MIXTURE_PRESETS[DataMixture(mixture_preset)]
     data_config = ABCTrainConfig(
         policy="dit",
         cache_root=str(Path(cache_root).expanduser()),
@@ -102,12 +109,10 @@ def prepare_dataset(
         train_steps=train_steps,
         seed=seed,
         num_workers=num_workers,
-        mixture_preset="tshirt" if mixture_preset == "real" else mixture_preset,
+        mixture=list(preset.components),
         val_batches=val_batches,
+        prompt=ABCPromptConfig() if prompt_config is None else prompt_config,
     )
-    if mixture_preset == "real":
-        # Prompts come from each episode's metadata; sample uniformly over usable frames.
-        data_config.mixture = [MixtureComponent("train_real", "val_real", 1.0, "")]
 
     # The native loader only needs these architecture fields from its model config.
     for name in ("state_dim", "action_dim", "chunk_length", "camera_keys", "vision_backbone"):
@@ -116,7 +121,12 @@ def prepare_dataset(
         data_config.model.vision_backbone = "dinov3"  # Same image preprocessing as plain DINO.
     data_config.flow.mask_state_ratio = mask_state_ratio
     torch.manual_seed(seed)
-    return make_dataloaders(data_config, norm_stats=norm_stats, resume_step=resume_step)
+    return make_dataloaders(
+        data_config,
+        norm_stats=norm_stats,
+        resume_step=resume_step,
+        uniform_frame_sampling=preset.uniform_frame_sampling,
+    )
 
 
 @jax.jit
@@ -243,6 +253,7 @@ def main(_):
         mask_state_ratio=FLAGS.mask_state_ratio,
         resume_step=int(train_state.step) * accumulation_steps,
         norm_stats=norm_stats,
+        prompt_config=ABCPromptConfig(**FLAGS.prompt.to_dict()),
     )
     print(f"Train batches: {len(train_loader)}")
     for name, loader in val_loaders.items():

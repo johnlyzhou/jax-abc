@@ -2,6 +2,103 @@
 
 JAX/Flax NNX implementation of ABC-DiT, with pretrained DINO vision and CLIP text conditioning.
 
+## Reproduction recipes
+
+Run from the repository root with the converted DINO/CLIP checkpoints and CLIP
+vocabulary at the default paths listed under [Training](#training). Both recipes
+initialize a fresh policy with pretrained encoders; omit checkpoint restore flags.
+The examples select four GPUs. Adjust device IDs for the machine and keep the
+global batch divisible by the GPU count times the per-device microbatch.
+
+### Previous bottles run
+
+This reproduces the training settings saved for `Bottles75kABCOriginal`
+(`sd123_20261006_210920_483dd8`): 75k updates, global batch 720, and the native
+81.72% real / 18.28% sim bottles mixture. Use `data/bottles_75k_reference`, prepared
+from the original `bottles_in_bin_real.tar` and `bottles_in_bin_sim.tar` archives.
+Filtering the newer `sim_224` release does not recreate those episodes or splits.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+XLA_PYTHON_CLIENT_MEM_FRACTION=.98 \
+XLA_PYTHON_CLIENT_PREALLOCATE=false \
+JAX_COMPILATION_CACHE_DIR=cache/jax_compilation \
+NUMPY_MADVISE_HUGEPAGE=0 \
+python main_dit.py \
+    --cache_root=data/bottles_75k_reference --mixture_preset=bottles \
+    --run_group=Bottles75kABCOriginal --seed=123 \
+    --train_steps=75000 --batch_size=720 --batch_size_per_device=180 \
+    --agent.vision_backbone=dinov3 --agent.freeze_dino=False \
+    --agent.dino_dtype=bf16 --agent.vision_lr_scale=1.0 \
+    --agent.learning_rate=1e-4 --agent.lr_warmup_steps=1000 \
+    --agent.adam_beta1=0.9 --agent.adam_beta2=0.95 --agent.adam_epsilon=1e-8 \
+    --agent.weight_decay=0.01 '--agent.weight_decay_mask=(?!)' \
+    --agent.max_grad_norm=10 --mask_state_ratio=0.1 \
+    --agent.max_action_prefix=8 --agent.p_prefix_cond=1.0 --agent.prefix_noise_scale=0.05 \
+    --prompt.use_operator_id_as_prompt=False --prompt.use_subtask_as_prompt=False \
+    --num_workers=16 --log_interval=20 --validation_interval=2500 --val_batches=4 \
+    --latest_checkpoint_interval=200 --checkpoint_interval=5000 --save_interval=75000
+```
+
+The checkpoint intervals above match the initial saved flags. Later resumes
+switched to model snapshots every 5k updates and disabled periodic full-state
+checkpoints; use `--save_interval=5000 --checkpoint_interval=0` for that layout.
+
+### Full-scale pretraining on all available data
+
+The `full` preset combines `real_full/train_real` with `train_sim` under the
+cache root, using all 24 released sim tasks and their episode prompts. It samples
+uniformly over usable training chunk starts across both pools. Source weights
+are computed after excluding short and unlabelled episodes and printed at startup;
+the resulting real-to-sim ratio is roughly 9:1, with no task balancing. This uses
+the expanded public dataset rather than the released checkpoint's historical
+five-task, 2.70% sim mixture. Validation uses the corresponding
+`real_full/val_real` and `val_sim` splits separately. Shared normalization comes
+from `norm_stats.json` at the cache root.
+
+Build the operator map once, then reuse the same file for subsequent runs:
+
+```bash
+python ~/abc/scripts/build_operator_label_map.py \
+    --roots data/real_full/train_real \
+    --out data/real_full/operator_label_map.json
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+XLA_PYTHON_CLIENT_MEM_FRACTION=.98 \
+XLA_PYTHON_CLIENT_PREALLOCATE=false \
+JAX_COMPILATION_CACHE_DIR=cache/jax_compilation \
+NUMPY_MADVISE_HUGEPAGE=0 \
+python main_dit.py \
+    --cache_root=data --mixture_preset=full \
+    --run_group=ABC130kFullPretrain200k --seed=0 \
+    --train_steps=200000 --batch_size=4608 --batch_size_per_device=128 \
+    --agent.vision_backbone=dinov3 --agent.freeze_dino=False \
+    --agent.dino_dtype=bf16 --agent.vision_lr_scale=0.1 \
+    --agent.learning_rate=1e-4 --agent.lr_warmup_steps=1000 \
+    --agent.adam_beta1=0.9 --agent.adam_beta2=0.95 --agent.adam_epsilon=1e-8 \
+    --agent.weight_decay=0.01 '--agent.weight_decay_mask=(?!)' \
+    --agent.max_grad_norm=10 --mask_state_ratio=0.1 \
+    --agent.max_action_prefix=8 --agent.p_prefix_cond=1.0 --agent.prefix_noise_scale=0.0 \
+    --prompt.use_operator_id_as_prompt=True \
+    --prompt.operator_label_map_path=data/real_full/operator_label_map.json \
+    --prompt.operator_prompting_mode=text_indexed --prompt.operator_dropout_prob=0.8 \
+    --prompt.use_subtask_as_prompt=True --prompt.subtask_mode=replace \
+    --prompt.subtask_dropout_prob=0.8 \
+    --num_workers=16 --log_interval=20 --validation_interval=2500 --val_batches=4 \
+    --latest_checkpoint_interval=200 --checkpoint_interval=0 --save_interval=5000
+```
+
+On four GPUs this accumulates nine microbatches per update. The selected global
+batch 4608 follows the paper's Section 3.1; Appendix B.3 instead reports 9216.
+The 200k-update duration, vision LR multiplier, warmup, clipping, and conditioning
+probabilities follow the paper. Adam betas/epsilon, zero prefix noise, and prompt
+formatting follow the reference code; their exact historical pretraining values
+are not all recorded in the released checkpoint. Validation applies available
+enabled labels without dropout, matching the native loader. The numerical and
+masked-loss differences in the [changelog](#changelog) still apply to both recipes.
+
 ## Training
 
 Provide the converted DINO and CLIP checkpoints and CLIP BPE vocabulary through
@@ -17,7 +114,7 @@ python main_dit.py \
     --batch_size=1024 --batch_size_per_device=32
 ```
 
-`--batch_size` is the global batch per optimizer update; `--batch_size_per_device`
+`--batch_size` is the global batch per optimizer update (default 4608); `--batch_size_per_device`
 is the microbatch per GPU (default 128). Exact divisibility is required:
 
 ```text
@@ -75,6 +172,48 @@ The root must contain `train_real/`, `val_real/`, and `norm_stats.json`.
 The real preset uses episode metadata prompts and samples uniformly over usable
 frames across the pool; it does not balance tasks. Preserve released splits.
 Use a model-only restore when switching data pools to start a fresh optimizer.
+
+### Operator and subtask conditioning
+
+The runner exposes the reference's prompt settings through `--prompt.*` and
+passes them to the native loader for both training and validation. Conditioning
+is disabled by default. Subtask labels come from each episode's `subtasks.json`;
+operator IDs come from `operator.json`, falling back to `episode_metadata.json`.
+
+Build an operator label map with the reference utility, using the training pool:
+
+```bash
+python ~/abc/scripts/build_operator_label_map.py \
+    --roots data/real_full/train_real \
+    --out data/real_full/operator_label_map.json
+```
+
+The map assigns each task's operator IDs ranks by collected duration, rendered
+as `operator 0`, `operator 1`, and so on. Keep the map with the experiment's
+assets and reuse it when resuming or evaluating the model.
+
+Enable both sources with the paper's 20% conditioning probability:
+
+```bash
+python main_dit.py --cache_root=data/real_full --mixture_preset=real \
+    --prompt.use_operator_id_as_prompt=True \
+    --prompt.operator_label_map_path=data/real_full/operator_label_map.json \
+    --prompt.operator_dropout_prob=0.8 \
+    --prompt.use_subtask_as_prompt=True \
+    --prompt.subtask_dropout_prob=0.8
+```
+
+These probabilities control dropping an available label. Their reference defaults
+are 0.2, meaning 80% conditioning when enabled. Missing labels leave the task
+prompt unchanged. The reference's `subtask_mode=replace` replaces the task prompt
+with the subtask; `append` uses `subtask_append_format` (default `{prompt}. {subtask}`).
+The operator label is appended afterward using `operator_append_format` (default
+`{prompt}. {operator}`). `operator_prompting_mode=text_name` selects the reference's
+name-based labels instead of the default `text_indexed` labels.
+
+Validation follows the reference: enabled labels always apply when available,
+without prompt dropout. The current full real validation split has operator IDs
+but no subtask labels, so enabling conditioning changes its operator prompts only.
 
 ## Resuming training and logging
 

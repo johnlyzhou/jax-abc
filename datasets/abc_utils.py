@@ -1,16 +1,55 @@
 """Adapt native ABC dataloaders to NumPy/JAX batches."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import einops
 import jax
+import numpy as np
+from abc_minimal.config import MIXTURE_PRESETS as NATIVE_MIXTURE_PRESETS
+from abc_minimal.config import MixtureComponent
 
 if TYPE_CHECKING:
     from abc_minimal.config import TrainConfig
     from abc_minimal.dataloader import DataParallelScope
     from torch.utils.data import DataLoader
+
+
+class DataMixture(StrEnum):
+    """Dataset mixtures accepted by the training runner."""
+
+    BOTTLES = "bottles"
+    TSHIRT = "tshirt"
+    SIM_TASK = "sim_task"
+    REAL = "real"
+    FULL = "full"
+
+
+@dataclass(frozen=True)
+class MixturePreset:
+    """Define dataset sources and whether to weight them by usable training chunk counts."""
+
+    components: tuple[MixtureComponent, ...]
+    uniform_frame_sampling: bool = False
+
+
+MIXTURE_PRESETS: dict[DataMixture, MixturePreset] = {
+    DataMixture.BOTTLES: MixturePreset(tuple(NATIVE_MIXTURE_PRESETS["bottles"])),
+    DataMixture.TSHIRT: MixturePreset(tuple(NATIVE_MIXTURE_PRESETS["tshirt"])),
+    DataMixture.SIM_TASK: MixturePreset(tuple(NATIVE_MIXTURE_PRESETS["sim_task"])),
+    # Empty task names retain each episode's metadata prompts.
+    DataMixture.REAL: MixturePreset((MixtureComponent("train_real", "val_real", 1.0, ""),)),
+    DataMixture.FULL: MixturePreset(
+        components=(
+            # Source weights are replaced by usable training chunk proportions after scanning.
+            MixtureComponent("real_full/train_real", "real_full/val_real", 0.5, ""),
+            MixtureComponent("train_sim", "val_sim", 0.5, ""),
+        ),
+        uniform_frame_sampling=True,
+    ),
+}
 
 
 def format_batch(batch: dict) -> tuple[dict, tuple[str, ...]]:
@@ -52,8 +91,13 @@ def make_dataloaders(
     data_scope: "DataParallelScope | None" = None,
     resume_step: int = 0,
     device: jax.Device | jax.sharding.Sharding | None = None,
+    uniform_frame_sampling: bool = False,
 ) -> tuple[ABCDataLoader, dict[str, ABCDataLoader], dict]:
-    """Build native training and per-component validation loaders with ABC normalization."""
+    """Build native loaders, optionally weighting sources by their usable training chunk counts.
+
+    With uniform_frame_sampling, every usable training chunk start has equal probability across sources.
+    Otherwise, sampling uses the configured mixture weights. Validation remains separate for each source.
+    """
     from abc_minimal.dataloader import DataParallelScope, build_train_loader, build_val_loaders
     from abc_minimal.operator import load_operator_label_maps
     from abc_minimal.preprocess import load_norm_stats
@@ -80,7 +124,7 @@ def make_dataloaders(
     operator_label_maps = load_operator_label_maps(config.prompt.operator_label_map_path)
     if config.prompt.use_operator_id_as_prompt and not config.prompt.operator_label_map_path:
         raise ValueError("Operator prompting requires an operator label map path.")
-    train_loader, _ = build_train_loader(
+    train_loader, train_components = build_train_loader(
         config,
         components,
         norm_stats,
@@ -90,6 +134,12 @@ def make_dataloaders(
         operator_label_maps=operator_label_maps,
         norm_preset=norm_preset,
     )
+    if uniform_frame_sampling:
+        # Count eligible starts after the native loader excludes short and unlabelled episodes.
+        counts = np.asarray([len(dataset) for dataset in train_components], dtype=np.float64)
+        train_loader.dataset.weights = counts / counts.sum()
+        for component, count, weight in zip(components, counts, train_loader.dataset.weights, strict=True):
+            print(f"[mixture] {component.train_dir}: {int(count)} usable chunk starts, weight={weight:.8f}")
     val_loaders, _ = build_val_loaders(
         config,
         components,
