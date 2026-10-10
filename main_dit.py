@@ -1,5 +1,3 @@
-"""Train ABC-DiT with native ABC data loading and JAX gradient accumulation."""
-
 import json
 import os
 import pickle
@@ -76,9 +74,7 @@ flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
-flags.DEFINE_enum(
-    "mixture_preset", DataMixture.BOTTLES.value, [mixture.value for mixture in DataMixture], "ABC dataset mixture."
-)
+flags.DEFINE_enum_class("mixture_preset", DataMixture.BOTTLES, DataMixture, "ABC dataset mixture.")
 flags.DEFINE_float("mask_state_ratio", 0.1, "Probability of masking proprioceptive state during training.")
 
 config_flags.DEFINE_config_file("agent", "agents/dit.py", lock_config=False)
@@ -93,7 +89,7 @@ def prepare_dataset(
     train_steps: int,
     seed: int,
     num_workers: int = 0,
-    mixture_preset: str = DataMixture.BOTTLES.value,
+    mixture_preset: DataMixture = DataMixture.BOTTLES,
     val_batches: int = 4,
     mask_state_ratio: float = 0.1,
     resume_step: int = 0,
@@ -101,7 +97,7 @@ def prepare_dataset(
     prompt_config: ABCPromptConfig | None = None,
 ) -> tuple[ABCDataLoader, dict[str, ABCDataLoader], dict]:
     """Build ABC train/validation loaders and return their shared normalization stats."""
-    preset = MIXTURE_PRESETS[DataMixture(mixture_preset)]
+    preset = MIXTURE_PRESETS[mixture_preset]
     data_config = ABCTrainConfig(
         policy="dit",
         cache_root=str(Path(cache_root).expanduser()),
