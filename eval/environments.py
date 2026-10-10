@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass(frozen=True)
 class EvalHorizon:
-    """Resolved budget at the environment's actual control timestep."""
+    """Episode step limit with its control timestep, timeout, and source."""
 
     max_steps: int
     control_dt: float
@@ -34,32 +34,25 @@ def resolve_horizon(
     max_steps: int | None = None,
     timeout_seconds: float | None = None,
 ) -> EvalHorizon:
-    """Resolve the episode's control-action budget independently of policy chunking.
-
-    Seconds measure simulated control time, excluding reset settling and policy
-    inference. Round up to a control action; overshoot is less than one action.
-    """
-    if not math.isfinite(control_dt) or control_dt <= 0:
-        raise ValueError("Control timestep must be positive")
+    """Determine the episode step limit from explicit settings or task defaults."""
     if max_steps is not None and timeout_seconds is not None:
         raise ValueError("Specify either max_steps or timeout_seconds, not both")
-    config = TASK_EVAL_CONFIGS.get(task, TaskEvalConfig())
     if max_steps is not None:
-        if max_steps <= 0:
-            raise ValueError("max_steps must be positive")
         return EvalHorizon(max_steps, control_dt, None, "explicit max_steps")
-    source = "explicit timeout_seconds" if timeout_seconds is not None else config.source
-    timeout_seconds = config.timeout_seconds if timeout_seconds is None else timeout_seconds
-    if timeout_seconds is None:
-        return EvalHorizon(config.fallback_steps, control_dt, None, source)
-    if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-        raise ValueError("timeout_seconds must be finite and positive")
-    max_steps = max(1, math.ceil(timeout_seconds / control_dt - 1e-9))
-    return EvalHorizon(max_steps, control_dt, timeout_seconds, source)
+
+    if timeout_seconds is not None:
+        max_steps = max(1, math.ceil(timeout_seconds / control_dt - 1e-9))
+        return EvalHorizon(max_steps, control_dt, timeout_seconds, "explicit timeout_seconds")
+    else:
+        config = TASK_EVAL_CONFIGS.get(task, TaskEvalConfig())
+        max_steps = config.fallback_steps
+        if config.timeout_seconds is not None:
+            max_steps = max(1, math.ceil(config.timeout_seconds / control_dt - 1e-9))
+        return EvalHorizon(max_steps, control_dt, config.timeout_seconds, config.source)
 
 
 def as_numpy(value):
-    """Copy Torch observations to the host; leave NumPy observations as arrays."""
+    """Copy Torch observations to the host and leave NumPy observations."""
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
     return np.asarray(value)
@@ -174,10 +167,7 @@ class SimulationEnv:
         self.task = task
         self.max_steps = max_steps
         self.timeout_seconds = timeout_seconds
-        self.metadata = {
-            "timing_scope": "batch" if backend.parallel else "world",
-            "record_terminal_frames": backend.parallel,
-        }
+        self.metadata = {"record_terminal_frames": backend.parallel}
         self.on_step = None
         self._ready = False
 
