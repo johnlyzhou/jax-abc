@@ -206,12 +206,12 @@ class DiTActor:
         """
         prefix_length = self.prefix_length
         if action_prefix is not None:
-            assert not self.prefix_length, "RTC and carry-based prefix conditioning cannot be combined."
             prefix_length = action_prefix.shape[1]
+            assert not self.prefix_length, "RTC and carry-based prefix conditioning cannot be combined."
             assert prefix_length < self.policy.max_prefix_length, "Prefix length exceeds training range."
-            assert prefix_length + self.execute_length <= self.policy.chunk_length, "Prediction is too short."
         else:
             action_prefix = carry
+
         noise = jax.vmap(
             lambda key: jax.random.normal(
                 key, (self.policy.chunk_length, self.policy.action_dim), dtype=jax.numpy.float32

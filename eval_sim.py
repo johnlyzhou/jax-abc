@@ -141,8 +141,8 @@ def main(_: list[str]) -> None:
     )
 
     # Evaluate the requested episodes and release the environment even if evaluation fails.
-    def progress_print_fn(start: int, chunk: int, active: int, size: int, infer_s: float) -> None:
-        print(f"batch={start} chunk={chunk} active={active}/{size} infer_s={infer_s:.3f}", flush=True)
+    def progress_print_fn(start: int, chunk: int, active: int, size: int) -> None:
+        print(f"batch={start} chunk={chunk} active={active}/{size}", flush=True)
 
     try:
         print(f"Task = {FLAGS.task}, prompt={FLAGS.prompt!r}, protocol={'rtc' if FLAGS.rtc else 'synchronous'}")

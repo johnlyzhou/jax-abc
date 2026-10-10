@@ -240,8 +240,7 @@ their own callable and carry initializer without changing the evaluator.
 
 The CLI options, task budgets, reset protocols, and video cadence are retained.
 Sequential records expose requested seeds and a `diverged=False` field; CPU
-simulator errors propagate. Chunk `steps_s` includes obtaining the next policy
-observation as part of the environment step.
+simulator errors propagate. Chunk metrics record rewards after each executed chunk.
 
 Install the task's simulator assets first using the reference repository:
 
@@ -319,10 +318,10 @@ resolved horizon.
 For task evaluation, use at least `--num_eval_episodes 50`, with fixed seeds and
 protocol across checkpoints. Short smoke
 runs only check integration. `summary.json` includes strict `success_rate`,
-final `mean_reward`, `mean_max_progress`, per-world task metadata and timings,
+final `mean_reward`, `mean_max_progress`, per-world task metadata and episode lengths,
 resolved physics, key rollout settings, and the local repository commit ID.
 The compact `jax_abc_sim_eval/v2` output omits package/source hashes, full model
-configuration, scene-state dumps, per-chunk timings, and repeated per-world horizons.
+configuration, scene-state dumps, per-chunk rewards, and repeated per-world horizons.
 The library evaluator still returns the detailed episode records. Git revision
 is captured when evaluation starts; `repo_dirty` includes staged and unstaged changes to tracked files,
 excluding untracked files. Both revision fields are null if the checkout has no accessible Git metadata.
@@ -360,8 +359,7 @@ Task timeouts, optional action prefixes, per-world videos, and progress metrics
 work in both modes. Once a world finishes, its result and video stop updating;
 it continues stepping internally until the rest of its batch finishes. Diverged
 worlds are marked failed and their observations are masked before later policy
-calls. Chunk timings in batched records describe the entire batch. Camera pixels
-currently pass through CPU preprocessing before JAX inference; this favors
+calls. Camera pixels currently pass through CPU preprocessing before JAX inference; this favors
 matching the existing preprocessing over eliminating host transfers.
 
 The evaluator derives per-world JAX sampling keys from the policy seed, global

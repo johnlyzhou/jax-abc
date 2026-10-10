@@ -1,14 +1,11 @@
-"""Reusable synchronous and RTC evaluation over a Gym-style chunked environment.
+"""Reusable synchronous and RTC evaluation over a Gym-style chunked environment."""
 
-The evaluator owns episode selection, chunk scheduling, sampling keys, and reporting. Environments own
-physics, task scores, termination, and time limits. Actors own sampling state.
-No checkpoint loading, simulator imports, or CLI namespaces are needed here.
-"""
+from __future__ import annotations
 
-import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -16,6 +13,77 @@ import numpy as np
 
 from eval.environments import SimulationEnv
 from eval.video import EpisodeVideos, VideoRecorder
+
+if TYPE_CHECKING:
+    from concurrent.futures import Future
+
+
+class RTCScheduler:
+    """Wraps the environment and sampling function to schedule asynchronous RTC inference and execution."""
+
+    def __init__(
+        self,
+        sample: Callable[[dict, int, np.ndarray | None], np.ndarray],
+        env: SimulationEnv,
+        *,
+        execute_length: int,
+        prefix_length: int,
+    ) -> None:
+        """Initialize action chunk lengths and the inference worker.
+
+        Args:
+            sample: Stateless function accepting observations, chunk index, and an optional action prefix of shape
+                (B, prefix_length, A). Returns actions *after* the prefix of shape (B, execute_length, A).
+            env: Environment to step on the calling thread.
+            execute_length: Number of actions executed from each prediction.
+            prefix_length: Number of committed tail actions used as conditioning and executed during sampling.
+        """
+        self.sample = sample
+        self.env = env
+        self.execute_length = execute_length
+        self.prefix_length = prefix_length
+        self.inference_pool = ThreadPoolExecutor(max_workers=1)
+        self.pending_prediction: Future[np.ndarray] | None = None
+
+    def close(self) -> None:
+        """Wait for sampling and release the background worker."""
+        self.inference_pool.shutdown(wait=True)
+
+    def check_pending_prediction(self) -> None:
+        """Surface unused prediction failures after a successful rollout."""
+        if self.pending_prediction is not None:
+            self.pending_prediction.result()
+
+    def get_actions(self, observations: dict, chunk_index: int) -> np.ndarray:
+        """Await the scheduled prediction, or sample the first chunk without a prefix."""
+        if self.pending_prediction is None:
+            return self.sample(observations, chunk_index, None)
+        prediction = self.pending_prediction.result()
+        self.pending_prediction = None
+        return prediction
+
+    def step_and_predict(
+        self, observations: dict, actions: np.ndarray, chunk_index: int
+    ) -> tuple[dict, np.ndarray, np.ndarray, np.ndarray, list[dict]]:
+        """Execute the current chunk and start the next prediction in the background.
+
+        Step the first execute_length - prefix_length actions, then start inference for the next action chunk
+        asynchronously before executing the remaining prefix_length actions.
+        """
+        if (chunk_index + 1) * self.execute_length >= self.env.horizon.max_steps:
+            return self.env.step(actions)
+
+        lead_index = self.execute_length - self.prefix_length
+        if lead_index:
+            result = self.env.step(actions[:, :lead_index])
+            observations = result[0]
+            if not self.env.active.any():
+                return result
+
+        prefix = actions[:, lead_index:].copy()
+        prefix[~self.env.active] = 0
+        self.pending_prediction = self.inference_pool.submit(self.sample, observations, chunk_index + 1, prefix)
+        return self.env.step(actions[:, lead_index:])
 
 
 @dataclass(frozen=True)
@@ -63,20 +131,27 @@ def rollout(
     execute_length: int = 15,
     progress: Callable | None = None,
 ) -> list[dict]:
-    """Run one cohort using a stateless callable or a callable with explicit carry.
+    """Run one cohort with synchronous or RTC action prediction.
 
-    actor_fn(observations=obs, rng=keys) returns actions of shape (B, execute_length, A).
-    execute_length is the number of actions executed per prediction, defaulting to 15.
-    With carry_init_fn(observations=obs), pass carry to the actor and expect
-    (actions, next_carry). Carry is a pytree of arrays with leading world axes;
-    finished slots are zeroed before subsequent calls. rng contains one JAX
-    key per world, derived from actor_seed, episode index, and chunk index.
+    Args:
+        actor_fn: Function that returns actions of shape (B, execute_length, A). If carry_init_fn is provided, also
+            takes carry and returns (actions, next_carry). If rtc_prefix_length > 0, instead accepts an action_prefix
+            of shape (B, rtc_prefix_length, A) and returns only the actions after that prefix.
+        env: Environment with support for chunked actions.
+        seeds: A list of environment reset seeds, one per world.
+        episode_indices: One episode index per world, useful when we run sequential batches of parallel environments.
+        actor_seed: Sampling seed for the actor_fn.
+        carry_init_fn: Optional callable to generate the initial actor carry on the first step.
+        options: Optional environment reset options.
+        recorder: Optional video recorder called for the initial observation and after each environment action.
+        rtc_prefix_length: Number of committed actions to execute while sampling the next prediction.
+        execute_length: Number of actions executed per prediction, defaulting to 15. Must be positive.
+        progress: Optional callback receiving the cohort's first episode index, chunk index, number of active worlds,
+            and total number of worlds.
 
-    With rtc_prefix_length > 0, launch the next inference that many actions before
-    the chunk ends. The actor receives action_prefix of shape (B, P, A), containing
-    the committed future actions, and returns only the actions after that prefix.
-    The first prediction is unprefixed. RTC requires a stateless actor; historical
-    carry cannot be combined with it. Slow inference is awaited at the chunk boundary.
+    Returns:
+        One record per world in episode_indices order, containing environment and episode information, world index,
+        policy seed, and per-chunk rewards.
     """
     if execute_length <= 0:
         raise ValueError("execute_length must be positive")
@@ -84,7 +159,8 @@ def rollout(
         raise ValueError("RTC prefix length must be between zero and execute_length")
     if rtc_prefix_length and carry_init_fn is not None:
         raise ValueError("RTC cannot be combined with historical actor carry")
-    observation, infos = env.reset(seed=seeds, options=options)
+
+    observation, _ = env.reset(seed=seeds, options=options)
     keys = jax.vmap(lambda i: jax.random.fold_in(jax.random.key(actor_seed), i))(
         jnp.asarray(episode_indices, dtype=jnp.uint32)
     )
@@ -92,17 +168,28 @@ def rollout(
     metrics = [[] for _ in seeds]
     active = np.ones(len(seeds), bool)
 
-    def sample(
-        observations: dict, chunk_index: int, action_prefix: np.ndarray | None = None
-    ) -> tuple[np.ndarray, float]:
-        start = time.perf_counter()
-        rng = jax.vmap(jax.random.fold_in, in_axes=(0, None))(keys, chunk_index)
+    def sample(observations: dict, chunk_index: int, action_prefix: np.ndarray | None = None) -> np.ndarray:
+        """Sample actions, update optional carry, and copy actions to the host."""
+        nonlocal carry
         kwargs = {} if action_prefix is None else {"action_prefix": action_prefix}
-        actions = actor_fn(observations=observations, rng=rng, **kwargs)
-        return np.asarray(jax.device_get(actions)), time.perf_counter() - start
+        if carry_init_fn is not None:
+            kwargs["carry"] = mask_carry(carry, active)
 
-    executor = ThreadPoolExecutor(max_workers=1) if rtc_prefix_length else None
-    pending = None
+        rng = jax.vmap(jax.random.fold_in, in_axes=(0, None))(keys, chunk_index)
+        prediction = actor_fn(observations=observations, rng=rng, **kwargs)
+
+        if carry_init_fn is not None:
+            actions, carry = prediction
+        else:
+            actions = prediction
+
+        return np.asarray(jax.device_get(actions))
+
+    if rtc_prefix_length > 0:
+        rtc = RTCScheduler(sample, env, execute_length=execute_length, prefix_length=rtc_prefix_length)
+    else:
+        rtc = None
+
     old_callback = env.on_step
     env.on_step = recorder
     try:
@@ -110,49 +197,28 @@ def rollout(
             recorder.initial(observation)
         chunk = 0
         while active.any():
-            if pending is not None:
-                actions, infer_s = pending.result()
-                pending = None
-            elif carry_init_fn is None:
-                actions, infer_s = sample(observation, chunk)
+            if rtc is not None:
+                actions = rtc.get_actions(observation, chunk)
             else:
-                start = time.perf_counter()
-                rng = jax.vmap(jax.random.fold_in, in_axes=(0, None))(keys, chunk)
-                carry = mask_carry(carry, active)
-                actions, carry = actor_fn(observations=observation, rng=rng, carry=carry)
-                actions = np.asarray(jax.device_get(actions))
-                infer_s = time.perf_counter() - start
+                actions = sample(observation, chunk)
             if actions.shape[1] != execute_length:
                 raise ValueError("Actor must return execute_length actions per prediction")
-            start = time.perf_counter()
-            if executor is not None and (chunk + 1) * execute_length < env.horizon.max_steps:
-                lead_index = execute_length - rtc_prefix_length
-                if lead_index:
-                    observation, rewards, terminated, truncated, infos = env.step(actions[:, :lead_index])
-                if env.active.any():
-                    # The observation is a host snapshot; only the main thread touches the simulator.
-                    prefix = actions[:, lead_index:].copy()
-                    prefix[~env.active] = 0
-                    pending = executor.submit(sample, observation, chunk + 1, prefix)
-                    observation, rewards, terminated, truncated, infos = env.step(actions[:, lead_index:])
+            if rtc is not None:
+                observation, rewards, terminated, truncated, infos = rtc.step_and_predict(observation, actions, chunk)
             else:
                 observation, rewards, terminated, truncated, infos = env.step(actions)
-            steps_s = time.perf_counter() - start
             for i in np.flatnonzero(active):
-                metric = {"chunk": chunk, "infer_s": infer_s, "steps_s": steps_s, "reward": float(rewards[i])}
-                if env.metadata.get("timing_scope") == "batch":
-                    metric["timing_scope"] = "batch"
-                metrics[i].append(metric)
+                metrics[i].append({"chunk": chunk, "reward": float(rewards[i])})
             active = ~(terminated | truncated)
             if progress is not None:
-                progress(episode_indices[0], chunk, int(active.sum()), len(seeds), infer_s)
+                progress(episode_indices[0], chunk, int(active.sum()), len(seeds))
             chunk += 1
     finally:
         env.on_step = old_callback
-        if executor is not None:
-            executor.shutdown(wait=True)
-    if pending is not None:
-        pending.result()
+        if rtc is not None:
+            rtc.close()
+    if rtc is not None:
+        rtc.check_pending_prediction()
     return [
         {
             **{k: v for k, v in info.items() if k != "episode"},
