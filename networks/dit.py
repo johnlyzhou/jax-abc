@@ -5,26 +5,11 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from networks.activations import GELU
+from networks.common import GELU, AdaLN, gate_residual
 from networks.embeddings import get_1d_sincos_pos_embed
 from utils.nnx_utils import Constant
 
 NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
-
-
-def modulate(x, shift, scale):
-    """Apply AdaLN-style scale and shift to a pre-normalized input, broadcast along the time axis if necessary."""
-    if shift.ndim == 2:
-        shift = shift[:, None]
-        scale = scale[:, None]
-    return x * (1 + scale) + shift
-
-
-def gate_residual(gate, residual):
-    """Apply gating to residual branch, broadcast along the time axis if necessary."""
-    if gate.ndim == 2:
-        gate = gate[:, None]
-    return gate * residual
 
 
 class DiTAttention(nnx.Module):
@@ -46,16 +31,16 @@ class DiTBlock(nnx.Module):
     """DiT block with AdaLN-Zero and vision cross-attention (9-way modulation)."""
 
     def __init__(self, hidden_size: int, num_heads: int, rngs: nnx.Rngs, mlp_ratio: float = 4.0):
-        self.ln_1 = NonAffineLayerNorm(hidden_size, rngs=rngs)
+        self.ln_1 = AdaLN(hidden_size, rngs=rngs)
         self.attn = DiTAttention(hidden_size, num_heads, rngs=rngs)
-        self.ln_2 = NonAffineLayerNorm(hidden_size, rngs=rngs)
+        self.ln_2 = AdaLN(hidden_size, rngs=rngs)
         mlp_hidden_dim = int(mlp_ratio * hidden_size)
         self.mlp = nnx.Sequential(
             nnx.Linear(hidden_size, mlp_hidden_dim, rngs=rngs),
             GELU(approximate=True),
             nnx.Linear(mlp_hidden_dim, hidden_size, rngs=rngs),
         )
-        self.norm_xattn = NonAffineLayerNorm(hidden_size, rngs=rngs)
+        self.norm_xattn = AdaLN(hidden_size, rngs=rngs)
         self.norm_xattn_kv = NonAffineLayerNorm(hidden_size, rngs=rngs)
         self.xattn = nnx.MultiHeadAttention(num_heads, hidden_size, rngs=rngs, decode=False)
         self.adaln_modulation = nnx.Sequential(
@@ -83,14 +68,14 @@ class DiTBlock(nnx.Module):
             jnp.split(modulation, 9, axis=-1)
         )
 
-        x = x + gate_residual(gate_msa, self.attn(modulate(self.ln_1(x), shift_msa, scale_msa)))
+        x = x + gate_residual(gate_msa, self.attn(self.ln_1(x, shift_msa, scale_msa)))
 
-        x_normed = modulate(self.norm_xattn(x), shift_xattn, scale_xattn)
+        x_normed = self.norm_xattn(x, shift_xattn, scale_xattn)
         kv = self.norm_xattn_kv(vision_tokens)
         xattn_out = self.xattn(x_normed, kv)
         x = x + gate_residual(gate_xattn, xattn_out)
 
-        x = x + gate_residual(gate_mlp, self.mlp(modulate(self.ln_2(x), shift_mlp, scale_mlp)))
+        x = x + gate_residual(gate_mlp, self.mlp(self.ln_2(x, shift_mlp, scale_mlp)))
         return x
 
 
@@ -98,7 +83,7 @@ class FinalLayer(nnx.Module):
     """Action chunk velocity output head."""
 
     def __init__(self, hidden_size: int, action_dim: int, rngs: nnx.Rngs):
-        self.ln_final = NonAffineLayerNorm(hidden_size, rngs=rngs)
+        self.ln_final = AdaLN(hidden_size, rngs=rngs)
         self.linear = nnx.Linear(hidden_size, action_dim, rngs=rngs)
         self.adaln_modulation = nnx.Sequential(
             nnx.silu,
@@ -111,7 +96,7 @@ class FinalLayer(nnx.Module):
             modulation = jnp.where(prefix_mask[..., None], modulation[:, :1], modulation[:, 1:])
 
         shift, scale = jnp.split(modulation, 2, axis=-1)
-        return self.linear(modulate(self.ln_final(x), shift, scale))
+        return self.linear(self.ln_final(x, shift, scale))
 
 
 class AttentionPoolBlock(nnx.Module):
