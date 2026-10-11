@@ -29,10 +29,10 @@ class GELU(nnx.Module):
 class AdaLN(nnx.LayerNorm):
     """Helper module to apply adaptive LayerNorm with provided scale and shift."""
 
-    def __init__(self, num_features: int, rngs: nnx.Rngs) -> None:
+    def __init__(self, num_features: int, rngs: nnx.Rngs):
         super().__init__(num_features, use_bias=False, use_scale=False, rngs=rngs)
 
-    def __call__(self, x: jax.Array, shift: jax.Array, scale: jax.Array) -> jax.Array:
+    def __call__(self, x, shift, scale):
         x = super().__call__(x)
         if shift.ndim == 2:
             shift = shift[:, None]
