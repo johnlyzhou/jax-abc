@@ -1,15 +1,11 @@
-from functools import partial
-
 import einops
 import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from networks.common import GELU, AdaLN, gate_residual
+from networks.common import GELU, AdaLN, NonAffineLayerNorm, gate_residual
 from networks.embeddings import get_1d_sincos_pos_embed
 from utils.nnx_utils import Constant
-
-NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
 
 
 class DiTAttention(nnx.Module):

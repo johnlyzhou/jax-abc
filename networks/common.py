@@ -1,8 +1,12 @@
 """Shared activation and adaptive normalization primitives."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 from flax import nnx
+
+NonAffineLayerNorm = partial(nnx.LayerNorm, use_bias=False, use_scale=False)
 
 
 def gate_residual(gate: jax.Array, residual: jax.Array) -> jax.Array:
