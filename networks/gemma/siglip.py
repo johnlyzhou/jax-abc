@@ -8,6 +8,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from networks.gemma.config import SigLIPVisionModelConfig
+
 
 def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
     """Follows the MoCo v3 logic."""
@@ -20,34 +22,6 @@ def posemb_sincos_2d(h, w, width, temperature=10_000.0, dtype=jnp.float32):
     x = jnp.einsum("m,d->md", x.flatten(), omega)
     pe = jnp.concatenate([jnp.sin(x), jnp.cos(x), jnp.sin(y), jnp.cos(y)], axis=1)
     return jnp.asarray(pe, dtype)[None, :, :]
-
-
-class AveragePool2D(nnx.Module):
-    """Reshapes and applies average pooling to a flattened square grid of visual tokens."""
-    def __init__(self, image_size: int, conv2d_patch_size: int, encoding_sequence_length: int):
-        self.patches_per_dim = image_size // conv2d_patch_size
-        self.output_grid_dim = int(encoding_sequence_length**0.5)
-
-        # Compute kernel size and stride dynamically, otherwise fall back to default values.
-        if self.patches_per_dim % self.output_grid_dim == 0:
-            self.kernel_size = self.patches_per_dim // self.output_grid_dim
-            self.stride = self.kernel_size
-        else:
-            self.kernel_size = 4
-            self.stride = 4
-
-    def __call__(self, x):
-        B, T, C = x.shape
-        width = int(T**0.5)
-        if width * width != T:
-            raise ValueError(f"Sequence length {T} cannot be reshaped to a square image.")
-
-        if self.kernel_size == 1:
-            return x
-        x = einops.rearrange(x, "b (h w) c -> b h w c", w=width)
-        x = nnx.avg_pool(x, window_shape=(self.kernel_size, self.kernel_size), strides=(self.stride, self.stride))
-        x = einops.rearrange(x, "b h w c -> b (h w) c")
-        return x
 
 
 class MlpBlock(nnx.Module):
@@ -89,9 +63,10 @@ class Encoder1DBlock(nnx.Module):
         num_heads: int = 12,
         dropout: float = 0.0,
         dtype_mm: str = "float32",
+        layer_norm_eps: float = 1e-6,
     ):
         assert in_dim % num_heads == 0
-        self.LayerNorm_0 = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm)
+        self.LayerNorm_0 = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm, epsilon=layer_norm_eps)
         self.MultiHeadDotProductAttention_0 = nnx.MultiHeadAttention(
             num_heads=num_heads,
             in_features=in_dim,
@@ -101,7 +76,7 @@ class Encoder1DBlock(nnx.Module):
             decode=False,
         )
         self.Dropout_0 = nnx.Dropout(dropout, rngs=rngs)
-        self.LayerNorm_1 = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm)
+        self.LayerNorm_1 = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm, epsilon=layer_norm_eps)
         self.MlpBlock_0 = MlpBlock(
             in_dim=in_dim,
             rngs=rngs,
@@ -137,6 +112,7 @@ class Encoder(nnx.Module):
         scan: bool = False,
         remat_policy: str = "nothing_saveable",
         dtype_mm: str = "float32",
+        layer_norm_eps: float = 1e-6,
     ):
         self.scan = scan
         self.depth = depth
@@ -154,6 +130,7 @@ class Encoder(nnx.Module):
                     mlp_dim=mlp_dim,
                     num_heads=num_heads,
                     dropout=dropout,
+                    layer_norm_eps=layer_norm_eps,
                 )
 
             self.encoderblock = create_stacked_block(rngs=rngs)
@@ -163,13 +140,14 @@ class Encoder(nnx.Module):
                     in_dim=in_dim,
                     rngs=rngs,
                     dtype_mm=dtype_mm,
+                    layer_norm_eps=layer_norm_eps,
                     mlp_dim=mlp_dim,
                     num_heads=num_heads,
                     dropout=dropout,
                 )
                 setattr(self, f"encoderblock_{lyr}", block_cur)
 
-        self.encoder_norm = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm)
+        self.encoder_norm = nnx.LayerNorm(num_features=in_dim, rngs=rngs, dtype=dtype_mm, epsilon=layer_norm_eps)
 
     def __call__(self, x):
         out = {}
@@ -262,6 +240,8 @@ class _Module(nnx.Module):
         scan: bool = False,
         remat_policy: str = "nothing_saveable",
         dtype_mm: str = "float32",
+        embedding_use_bias: bool = True,
+        layer_norm_eps: float = 1e-6,
     ):
         h, w, c = in_shape
         h_patches = h // patch_size[0]
@@ -279,6 +259,7 @@ class _Module(nnx.Module):
             strides=patch_size,
             padding="VALID",
             dtype=jnp.float32,
+            use_bias=embedding_use_bias,
             rngs=rngs,
         )
 
@@ -309,6 +290,7 @@ class _Module(nnx.Module):
             scan=scan,
             remat_policy=remat_policy,
             dtype_mm=dtype_mm,
+            layer_norm_eps=layer_norm_eps,
         )
 
         if pool_type == "map":
@@ -398,6 +380,62 @@ def Module(
 ):
     """Factory function."""
     return _Module(in_shape, rngs, num_classes, **{**decode_variant(variant), **kw})
+
+
+class AveragePool2D(nnx.Module):
+    """ABC's spatial pooling adapter for a flattened square grid of visual tokens."""
+
+    def __init__(self, image_size: int, conv2d_patch_size: int, encoding_sequence_length: int):
+        self.patches_per_dim = image_size // conv2d_patch_size
+        self.output_grid_dim = int(encoding_sequence_length**0.5)
+
+        # Compute kernel size and stride dynamically, otherwise fall back to default values.
+        if self.patches_per_dim % self.output_grid_dim == 0:
+            self.kernel_size = self.patches_per_dim // self.output_grid_dim
+            self.stride = self.kernel_size
+        else:
+            self.kernel_size = 4
+            self.stride = 4
+
+    def __call__(self, x):
+        B, T, C = x.shape
+        width = int(T**0.5)
+        if width * width != T:
+            raise ValueError(f"Sequence length {T} cannot be reshaped to a square image.")
+
+        if self.kernel_size == 1:
+            return x
+        x = einops.rearrange(x, "b (h w) c -> b h w c", w=width)
+        x = nnx.avg_pool(x, window_shape=(self.kernel_size, self.kernel_size), strides=(self.stride, self.stride))
+        x = einops.rearrange(x, "b h w c -> b (h w) c")
+        return x
+
+
+class SigLIPVisionModel(nnx.Module):
+    """Wrapper combining the SigLIP encoder with the AveragePool2D adapter."""
+
+    def __init__(self, config: SigLIPVisionModelConfig, rngs: nnx.Rngs, dtype_mm: str = "float32"):
+        """Initialize the encoder and pooling from the vision configuration."""
+        self.encoder = Module(
+            (config.image_size, config.image_size, config.input_channels),
+            rngs=rngs,
+            width=config.embedding_dim,
+            depth=config.num_hidden_layers,
+            mlp_dim=config.intermediate_size,
+            num_heads=config.num_attention_heads,
+            patch_size=(config.conv2d_patch_size, config.conv2d_patch_size),
+            embedding_use_bias=config.embedding_use_bias,
+            layer_norm_eps=config.layer_norm_eps,
+            pool_type="none",
+            scan=True,
+            dtype_mm=dtype_mm,
+        )
+        self.avg_pool = AveragePool2D(config.image_size, config.conv2d_patch_size, config.encoding_sequence_length)
+
+    def __call__(self, images):
+        """Encode images of shape (B, H, W, C) into pooled visual tokens."""
+        encoded, _ = self.encoder(images)
+        return self.avg_pool(encoded)
 
 
 def decode_variant(variant):
