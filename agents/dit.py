@@ -176,7 +176,7 @@ class DiTPolicy(nnx.Module):
         vision_tokens = self.networks["vision_tokens_proj"](token_stack)
         cam_embed = self.networks["vision_camera_embed"](jnp.arange(Nc))
         vision_tokens = vision_tokens + cam_embed[None, :, None, :]
-        return einops.rearrange(vision_tokens, "b nc k d -> b (nc k) d")
+        return einops.rearrange(vision_tokens, "b nc q d -> b (nc q) d")
 
     def build_vision_tokens(self, images: dict[str, jax.Array]) -> jax.Array:
         """Encode images as a sequence of vision tokens.
