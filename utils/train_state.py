@@ -303,6 +303,10 @@ class EMATrainState(TrainState):
         nnx.update(model, self.ema_params)
 
 
+class EMAGradAccTrainState(EMATrainState, GradAccTrainState):
+    """Update EMA once per optimizer step after accumulating weighted microbatch gradients."""
+
+
 def load_checkpoint(restore_path: str, filename: str) -> tuple[dict, str]:
     """Load one checkpoint from a uniquely matched directory."""
     matched_directories = glob.glob(restore_path)
@@ -415,10 +419,15 @@ def restore_trainstate(train_state: TrainState, restore_path: str, restore_epoch
         state=flax.serialization.from_state_dict(train_state.state, checkpoint["state"]),
         opt_state=flax.serialization.from_state_dict(train_state.opt_state, checkpoint["opt_state"]),
     )
-    if isinstance(train_state, EMATrainState) and "ema_params" in checkpoint:
-        train_state_dict["ema_params"] = flax.serialization.from_state_dict(
-            train_state.ema_params, checkpoint["ema_params"]
-        )
+    if isinstance(train_state, EMATrainState):
+        if "ema_params" in checkpoint:
+            train_state_dict["ema_params"] = flax.serialization.from_state_dict(
+                train_state.ema_params, checkpoint["ema_params"]
+            )
+        else:
+            train_state_dict["ema_params"] = jax.tree.map(
+                jnp.copy, train_state_dict["state"].filter(train_state.filter_fn)
+            )
 
     print(f"Restored from {checkpoint_path}")
 
