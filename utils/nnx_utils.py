@@ -145,12 +145,17 @@ def merge_params(loaded_params, params, *, missing_regex: str):
 
     result = {}
     unmatched = []
+
+    def match_array(value, reference):
+        """Check and cast array leaves, including constants containing tuples of arrays."""
+        if value.shape != reference.shape:
+            raise ValueError(f"{ks}: expected shape {reference.shape}, got {value.shape}")
+        return value.astype(reference.dtype) if value.dtype != reference.dtype else value
+
     for ks, v in loaded_by_str.items():
         if ks in ref_by_str:
             orig_k, ref_v = ref_by_str[ks]
-            if v.shape != ref_v.shape:
-                raise ValueError(f"{ks}: expected shape {ref_v.shape}, got {v.shape}")
-            result[orig_k] = v.astype(ref_v.dtype) if v.dtype != ref_v.dtype else v
+            result[orig_k] = jax.tree.map(match_array, v, ref_v)
         else:
             unmatched.append(ks)
     if unmatched:
