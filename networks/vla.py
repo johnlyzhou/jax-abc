@@ -269,10 +269,26 @@ class GemmaVLABackbone(nnx.Module):
             siglip_remat_policy=config.get("siglip_remat_policy", "nothing_saveable"),
         )
         self.tokenizer = self.gemma_model.tokenizer
+        # Match Torch Linear's uniform initialization for the newly trained state projection.
+        state_kernel_init = init.variance_scaling(1 / 3, "fan_in", "uniform")
         self.state_proj_mlp = nnx.Sequential(
-            nnx.Linear(state_dim, 256, dtype=parameter_dtype, rngs=rngs),
+            nnx.Linear(
+                state_dim,
+                256,
+                dtype=parameter_dtype,
+                kernel_init=state_kernel_init,
+                bias_init=partial(jax.random.uniform, minval=-(state_dim**-0.5), maxval=state_dim**-0.5),
+                rngs=rngs,
+            ),
             nnx.silu,
-            nnx.Linear(256, self.model_config.hidden_size, dtype=parameter_dtype, rngs=rngs),
+            nnx.Linear(
+                256,
+                self.model_config.hidden_size,
+                dtype=parameter_dtype,
+                kernel_init=state_kernel_init,
+                bias_init=partial(jax.random.uniform, minval=-(256**-0.5), maxval=256**-0.5),
+                rngs=rngs,
+            ),
         )
 
         # Register robot-specific state and action tokens.

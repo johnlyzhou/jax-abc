@@ -156,11 +156,11 @@ def prepare_dataset(
 
 @jax.jit
 def validation_step(train_state, batch):
-    """Evaluate a batch and advance evaluation state using the cached model graph."""
+    """Evaluate a batch and return advanced RNGs without copying model and optimizer buffers."""
     agent = nnx.merge(train_state.model_def, train_state.state)
     agent.eval()
     _, info = train_state.loss_fn(agent, batch, validation=True)
-    return train_state.replace(state=nnx.state(agent)), info
+    return nnx.state(agent, nnx.RngState), info
 
 
 def validate(train_state, val_loaders, backbone, data_sharding):
@@ -173,7 +173,9 @@ def validate(train_state, val_loaders, backbone, data_sharding):
         for batch, prompts in loader:
             batch.update(tokenize_prompts(prompts, backbone))
             batch_size = batch["actions"].shape[0]
-            val_state, info = validation_step(val_state, jax.device_put(batch, data_sharding))
+            rng_state, info = validation_step(val_state, jax.device_put(batch, data_sharding))
+            _, other_state = val_state.state.split(nnx.RngState, ...)
+            val_state = val_state.replace(state=nnx.State.merge(rng_state, other_state))
             for key, value in jax.device_get(info).items():
                 totals[key] = totals.get(key, 0.0) + float(value) * batch_size
             num_examples += batch_size
