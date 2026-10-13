@@ -60,6 +60,24 @@ This repository implements ABC-DiT training and inference in JAX with Flax NNX.
 - Avoid duplicating validation across layers. Keep inference wrappers free of unnecessary shape and finiteness checks.
 - Preserve documented inclusive or exclusive bounds when refactoring checks.
 
+# README Style
+
+- Keep the README focused on commands, brief explanations, and the changelog.
+- Organize top-level sections as shared setup and assets, ABC-DiT, ABC-VLA, and the changelog.
+- Keep installation, data preparation, and shared training options together in the shared section.
+- Group each model's assets, download/conversion commands, training instructions, and supported evaluation instructions
+  in its own section. Avoid separate setup and training sections that split the same model's instructions.
+- Start asset subsections with a table listing assets, default or example paths, and corresponding flags.
+  Give DiT and VLA separate asset tables, and distinguish defaults from example paths.
+- Use concise tables for training options and defaults when they make the commands easier to use.
+- Use bullet lists for independent options, requirements, or behavior notes instead of paragraphs of short sentences.
+- Avoid semicolons in README prose and tables.
+- Omit machine-specific paths, GPU-count commentary, local run history, training timings, and extensive benchmark
+  or experimental details. Keep only the constraints needed to run the commands correctly.
+- Separate changelog entries into training and evaluation differences, with shared numerical differences grouped
+  separately and model-specific entries identified where useful.
+- Update commands, tables, and changelog entries when options are changed or removed, and check for stale references.
+
 # Verification
 
 - Run Ruff lint and formatting checks on changed Python files, plus git diff --check.
