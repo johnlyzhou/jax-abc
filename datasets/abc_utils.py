@@ -11,6 +11,8 @@ import numpy as np
 from abc_minimal.config import MIXTURE_PRESETS as NATIVE_MIXTURE_PRESETS
 from abc_minimal.config import MixtureComponent
 
+from datasets.metadata_cache import bound_metadata_caches, initialize_metadata_caches
+
 if TYPE_CHECKING:
     from abc_minimal.config import TrainConfig
     from abc_minimal.dataloader import DataParallelScope
@@ -154,6 +156,9 @@ def make_dataloaders(
     for loader in (train_loader, *val_loaders.values()):
         if loader.num_workers > 0:
             loader.multiprocessing_context = "spawn"
+            loader.worker_init_fn = initialize_metadata_caches
+        else:
+            bound_metadata_caches(loader.dataset)
 
     return (
         ABCDataLoader(train_loader, device),

@@ -99,7 +99,9 @@ Full data mixture:
 | `--batch_size_per_device` | Microbatch per GPU |
 | `JAX_COMPILATION_CACHE_DIR=cache/jax_compilation` | Reuse compilations across runs |
 
-Both `main_dit.py` and `main_vla.py` weight loss and gradients by valid action counts across GPUs and microbatches.
+- Both entrypoints weight loss and gradients by valid action counts across GPUs and microbatches.
+- Loader metadata caches are bounded per process to prevent continual memory growth during long runs.
+  Evicted metadata is reloaded without changing sampling or labels.
 
 #### Operator and subtask conditioning
 
