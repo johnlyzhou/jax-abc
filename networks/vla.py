@@ -275,6 +275,13 @@ class GemmaVLABackbone(nnx.Module):
             nnx.Linear(256, self.model_config.hidden_size, dtype=parameter_dtype, rngs=rngs),
         )
 
+        # Cast backbone matrix operations while preserving embedding and normalization dtypes.
+        if config.get("autocast_dtype") is not None:
+            compute_dtype = jnp.dtype(config.autocast_dtype)
+            for _, node in nnx.iter_graph(self):
+                if isinstance(node, (nnx.Linear, nnx.LinearGeneral, nnx.Conv, nnx.MultiHeadAttention)):
+                    node.dtype = compute_dtype
+
         # Register robot-specific state and action tokens.
         self.state_proj_id = self.tokenizer.get_unused_id()
         self.tokenizer.register_state_token(self.state_proj_id, tag=STATE_TOKEN_TAG)

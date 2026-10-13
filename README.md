@@ -318,7 +318,8 @@ python main_dit.py \
 | Global batch | 4608 | `--batch_size` |
 | Microbatch per GPU | 16 | `--batch_size_per_device` |
 | Loader workers | 36 | `--num_workers` |
-| Backbone dtype | FP32 | `--agent.backbone.dtype` |
+| Backbone parameter dtype | FP32 | `--agent.backbone.dtype` |
+| Backbone matrix compute | BF16 | `--agent.backbone.autocast_dtype` |
 | Gemma recomputation | `dots_with_no_batch_dims_saveable` | `--agent.backbone.gemma_remat_policy` |
 | SigLIP recomputation | `nothing_saveable` | `--agent.backbone.siglip_remat_policy` |
 | Action-head recomputation | `dots_with_no_batch_dims_saveable` | `--agent.dit.remat_policy` |
@@ -332,6 +333,9 @@ python main_vla.py --cache_root=data --mixture_preset=full \
 ```
 
 - Fresh training loads the backbone from `--gemma_ckpt` and keeps the token embedding frozen by default.
+- BF16 matrix compute covers Gemma, SigLIP, and the state projection. Parameters and optimizer state remain FP32
+  with the default configuration; embeddings, normalization, observation pooling, and the action head retain
+  their existing compute dtypes. Set `--agent.backbone.autocast_dtype=float32` for FP32 compute.
 - Adjust the microbatch to fit GPU memory while preserving global batch divisibility.
 - Recomputation flags accept JAX checkpoint-policy names. Set `None` in a config file to disable recomputation.
 - Use the shared [prompt options](#operator-and-subtask-conditioning) and [restore flags](#resuming-and-fine-tuning).
@@ -476,7 +480,8 @@ These precision fixes and backend differences affect model computations in both 
 
 #### VLA
 
-- **Backbone precision:** Gemma/SigLIP uses FP32 by default. BF16 training parity with the PyTorch reference
-  remains unresolved.
+- **Backbone precision:** BF16 matrix compute is enabled by default in Gemma, SigLIP, and the state projection,
+  following the scope of ABC's default PyTorch backbone autocast. Native JAX GELU and attention implementations
+  are retained; exact numerical and training parity with the PyTorch reference remain unresolved.
 - **Numerical targets:** PyTorch and the official Gemma Linen implementation use different precision policies.
   Full decoder and training-gradient comparisons against Linen remain outstanding.

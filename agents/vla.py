@@ -320,6 +320,8 @@ def get_config():
                 "feature_layer": -1,
                 "proprio_token": True,
                 "dtype": "float32",
+                # Optional matrix compute dtype; parameters retain their configured dtype.
+                "autocast_dtype": "bfloat16",
                 "train_backbone": True,
                 "train_siglip": True,
                 "train_token_embedding": False,
