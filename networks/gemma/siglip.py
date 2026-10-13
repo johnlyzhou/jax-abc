@@ -110,7 +110,7 @@ class Encoder(nnx.Module):
         num_heads: int = 12,
         dropout: float = 0.0,
         scan: bool = False,
-        remat_policy: str = "nothing_saveable",
+        remat_policy: str | None = "nothing_saveable",
         dtype_mm: str = "float32",
         layer_norm_eps: float = 1e-6,
     ):
@@ -166,7 +166,7 @@ class Encoder(nnx.Module):
                 return (x, new_rng_state), (block_out, new_other_slice)
 
             if self.remat_policy is not None:
-                policy = getattr(jax.checkpoint_policies, self.remat_policy, None)
+                policy = getattr(jax.checkpoint_policies, self.remat_policy)
                 scan_fn = jax.checkpoint(scan_fn, policy=policy, prevent_cse=False)
 
             init_carry = (x, rng_state)
@@ -238,7 +238,7 @@ class _Module(nnx.Module):
         pool_type: str = "gap",  # ('gap', 'map', 'tok')
         head_zeroinit: bool = True,
         scan: bool = False,
-        remat_policy: str = "nothing_saveable",
+        remat_policy: str | None = "nothing_saveable",
         dtype_mm: str = "float32",
         embedding_use_bias: bool = True,
         layer_norm_eps: float = 1e-6,
@@ -414,7 +414,13 @@ class AveragePool2D(nnx.Module):
 class SigLIPVisionModel(nnx.Module):
     """Wrapper combining the SigLIP encoder with the AveragePool2D adapter."""
 
-    def __init__(self, config: SigLIPVisionModelConfig, rngs: nnx.Rngs, dtype_mm: str = "float32"):
+    def __init__(
+        self,
+        config: SigLIPVisionModelConfig,
+        rngs: nnx.Rngs,
+        dtype_mm: str = "float32",
+        remat_policy: str | None = "nothing_saveable",
+    ):
         """Initialize the encoder and pooling from the vision configuration."""
         self.encoder = Module(
             (config.image_size, config.image_size, config.input_channels),
@@ -428,6 +434,7 @@ class SigLIPVisionModel(nnx.Module):
             layer_norm_eps=config.layer_norm_eps,
             pool_type="none",
             scan=True,
+            remat_policy=remat_policy,
             dtype_mm=dtype_mm,
         )
         self.avg_pool = AveragePool2D(config.image_size, config.conv2d_patch_size, config.encoding_sequence_length)

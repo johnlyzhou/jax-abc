@@ -173,9 +173,10 @@ class Gemma3DecoderLayer(nnx.Module):
 class GemmaModel(nnx.Module):
     """Gemma model with a stack of alternating N local and 1 global attention decoder layers."""
 
-    def __init__(self, config: GemmaConfig, rngs: nnx.Rngs):
+    def __init__(self, config: GemmaConfig, rngs: nnx.Rngs, remat_policy: str | None = None):
         self.config = config
         self.vocab_size = config.vocab_size
+        self.remat_policy = remat_policy
 
         self.layers = [
             Gemma3DecoderLayer(
@@ -198,8 +199,13 @@ class GemmaModel(nnx.Module):
         stop_layer_index: int | None = None,
         apply_final_norm: bool = True,
     ):
+        layer_fn = Gemma3DecoderLayer.__call__
+        if self.remat_policy is not None:
+            policy = getattr(jax.checkpoint_policies, self.remat_policy)
+            # Prevent compiler elimination of checkpoints in the unrolled decoder.
+            layer_fn = nnx.remat(layer_fn, policy=policy)
         for i, layer in enumerate(self.layers):
-            hidden_states = layer(hidden_states, freqs_cis[layer.attn_type], mask=mask, local_mask=local_mask)
+            hidden_states = layer_fn(layer, hidden_states, freqs_cis[layer.attn_type], mask, local_mask)
             if stop_layer_index is not None and i >= stop_layer_index:
                 break
 
@@ -211,15 +217,23 @@ class GemmaModel(nnx.Module):
 class Gemma3ForMultimodalLM(nnx.Module):
     """Multimodal wrapper following ABC's Gemma3 implementation."""
 
-    def __init__(self, config: GemmaConfig, rngs: nnx.Rngs):
+    def __init__(
+        self,
+        config: GemmaConfig,
+        rngs: nnx.Rngs,
+        gemma_remat_policy: str | None = None,
+        siglip_remat_policy: str | None = "nothing_saveable",
+    ):
         """Initialize the text and vision stacks and non-trainable RoPE tables."""
         self.config = config
         self.dtype = config.get_dtype()
 
         self.tokenizer = Tokenizer(config.tokenizer)
         self.text_token_embedder = nnx.Embed(config.vocab_size, config.hidden_size, dtype=self.dtype, rngs=rngs)
-        self.model = GemmaModel(config, rngs=rngs)
-        self.siglip_vision_model = SigLIPVisionModel(config.vision_config, rngs=rngs, dtype_mm=str(self.dtype))
+        self.model = GemmaModel(config, rngs=rngs, remat_policy=gemma_remat_policy)
+        self.siglip_vision_model = SigLIPVisionModel(
+            config.vision_config, rngs=rngs, dtype_mm=str(self.dtype), remat_policy=siglip_remat_policy
+        )
         self.mm_soft_embedding_norm = RMSNorm(config.vision_config.embedding_dim, eps=config.rms_norm_eps)
         self.mm_input_projection = Linear(
             config.vision_config.embedding_dim, config.hidden_size, dtype=self.dtype, rngs=rngs

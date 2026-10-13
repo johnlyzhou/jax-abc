@@ -262,7 +262,12 @@ class GemmaVLABackbone(nnx.Module):
         self.num_images = num_images
 
         # Initialize backbone components.
-        self.gemma_model = Gemma3ForMultimodalLM(self.model_config, rngs=rngs)
+        self.gemma_model = Gemma3ForMultimodalLM(
+            self.model_config,
+            rngs=rngs,
+            gemma_remat_policy=config.get("gemma_remat_policy"),
+            siglip_remat_policy=config.get("siglip_remat_policy", "nothing_saveable"),
+        )
         self.tokenizer = self.gemma_model.tokenizer
         self.state_proj_mlp = nnx.Sequential(
             nnx.Linear(state_dim, 256, dtype=parameter_dtype, rngs=rngs),

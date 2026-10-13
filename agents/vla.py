@@ -323,6 +323,8 @@ def get_config():
                 "train_backbone": True,
                 "train_siglip": True,
                 "train_token_embedding": False,
+                "gemma_remat_policy": "dots_with_no_batch_dims_saveable",  # Checkpoint policy for decoder layers.
+                "siglip_remat_policy": "nothing_saveable",  # Checkpoint policy for scanned vision blocks.
             },
             "dit": {
                 "hidden_size": 512,
@@ -336,7 +338,7 @@ def get_config():
                 "pool_num_heads": 8,
                 "pool_qk_norm": True,
                 "direct_state_conditioning": True,
-                "remat_policy": "nothing_saveable",
+                "remat_policy": "dots_with_no_batch_dims_saveable",  # Checkpoint policy for scanned action blocks.
                 "scan_unroll": True,
             },
         }
