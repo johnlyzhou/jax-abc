@@ -73,8 +73,8 @@ flags.DEFINE_string("gemma_ckpt", None, "Converted NNX Gemma multimodal backbone
 flags.DEFINE_string("tokenizer_path", None, "Gemma SentencePiece model path; defaults to the reference package asset.")
 
 flags.DEFINE_integer("batch_size", 4608, "Global batch size per optimizer update, including accumulation.")
-flags.DEFINE_integer("batch_size_per_device", 128, "Microbatch size per GPU.")
-flags.DEFINE_integer("num_workers", 16, "Number of ABC data-loading workers.")
+flags.DEFINE_integer("batch_size_per_device", 16, "Microbatch size per GPU.")
+flags.DEFINE_integer("num_workers", 36, "Number of ABC data-loading workers.")
 flags.DEFINE_integer("val_batches", 4, "Number of validation batches per dataset component.")
 
 flags.DEFINE_string("cache_root", str(Path(__file__).resolve().parent / "data"), "ABC dataset directory.")
