@@ -3,12 +3,12 @@
 JAX/Flax NNX implementations of ABC-DiT with DINO/CLIP conditioning and ABC-VLA with Gemma 3 4B/SigLIP.
 Both models share data preparation and training utilities. Simulation evaluation currently supports DiT.
 
-- [Setup](#setup)
-- [Training](#training): shared options, [ABC-DiT](#abc-dit), and [ABC-VLA](#abc-vla)
-- [Simulation evaluation](#simulation-evaluation)
+- [Shared setup and assets](#shared-setup-and-assets)
+- [ABC-DiT](#abc-dit): assets, training, and simulation evaluation
+- [ABC-VLA](#abc-vla): assets and training
 - [Changelog](#changelog)
 
-## Setup
+## Shared setup and assets
 
 Use Python 3.11 on Linux with an NVIDIA GPU. Run commands from the repository root.
 Install the package and clone the pinned [ABC reference](https://github.com/amazon-far/abc/tree/6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0)
@@ -91,92 +91,7 @@ Full data mixture:
 - Sampling is uniform over usable training chunk starts, roughly 9:1 real-to-sim without task balancing.
 - Validation uses each pool separately, with shared normalization from `data/norm_stats.json`.
 
-### DiT
-
-| Asset | Default or example path | Flag |
-| --- | --- | --- |
-| DINOv3 ViT-B/16 checkpoint | `checkpoints/dinov3_vitb16_nnx.pkl` | Training: `--dino_ckpt` |
-| CLIP ViT-B/32 text checkpoint | `checkpoints/clip_vitb32_text_nnx.pkl` | Training: `--clip_ckpt`<br>Evaluation: `--clip_checkpoint` |
-| CLIP BPE vocabulary | `cache/clip/bpe_simple_vocab_16e6.txt.gz` | Training: `--clip_bpe_path`<br>Evaluation: `--clip_bpe` |
-| Released 200k pretrained policy | `checkpoints/pretrain_200k/model.pkl` | Training: `--restore_model_path`<br>Evaluation: `--checkpoint` |
-| Released 75k bottles policy | `checkpoints/bottles_75k/model.pkl` | Training: `--restore_model_path`<br>Evaluation: `--checkpoint` |
-
-- Encoder paths are defaults, and released-policy paths are examples.
-- Released policies include their trained DINO backbone and require separate CLIP text weights and vocabulary.
-
-Download [DINOv3 ViT-B/16](https://huggingface.co/facebook/dinov3-vitb16-pretrain-lvd1689m) after accepting
-its access terms, then convert it:
-
-```bash
-hf auth login
-hf download facebook/dinov3-vitb16-pretrain-lvd1689m model.safetensors --local-dir checkpoints/dino
-JAX_PLATFORMS=cpu python -m scripts.convert_dino_checkpoint \
-    --input checkpoints/dino/model.safetensors \
-    --output checkpoints/dinov3_vitb16_nnx.pkl
-```
-
-Download the official [OpenAI CLIP weights](https://github.com/openai/CLIP/blob/main/clip/clip.py)
-and vocabulary, then convert the text encoder:
-
-```bash
-mkdir -p checkpoints/clip cache/clip
-curl -fL -o checkpoints/clip/ViT-B-32.pt \
-    https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt
-curl -fL -o cache/clip/bpe_simple_vocab_16e6.txt.gz \
-    https://raw.githubusercontent.com/openai/CLIP/main/clip/bpe_simple_vocab_16e6.txt.gz
-JAX_PLATFORMS=cpu python -m scripts.convert_clip_checkpoint \
-    --input checkpoints/clip/ViT-B-32.pt \
-    --output checkpoints/clip_vitb32_text_nnx.pkl
-```
-
-Download and convert the [released ABC policies](https://github.com/amazon-far/abc/blob/6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0/prepare.py):
-
-```bash
-python "$ABC_REFERENCE/prepare.py" --pretrained --cache checkpoints/abc
-python "$ABC_REFERENCE/prepare.py" --checkpoint --cache checkpoints/abc
-
-JAX_PLATFORMS=cpu python -m scripts.convert_dit_checkpoint \
-    --input checkpoints/abc/abc_dit_xl_200k_model.pt \
-    --output checkpoints/pretrain_200k/model.pkl
-cp checkpoints/abc/abc_dit_xl_200k_model.json checkpoints/pretrain_200k/model.json
-
-JAX_PLATFORMS=cpu python -m scripts.convert_dit_checkpoint \
-    --input checkpoints/abc/bottles_75k.pt \
-    --output checkpoints/bottles_75k/model.pkl
-```
-
-- Each conversion writes `norm_stats.json` beside the policy, with separate directories for each policy's statistics.
-- Keep the 200k checkpoint metadata as `model.json` for simulation prompt lookup.
-- Pass `--config path.json` for other DINO-backed architectures. CLIP vision policies are unsupported.
-
-### VLA
-
-| Asset | Example path | Flag |
-| --- | --- | --- |
-| Converted Gemma 3 4B/SigLIP backbone | `checkpoints/gemma3_4b_pt_nnx.pkl` | `--gemma_ckpt` |
-| ABC Gemma SentencePiece tokenizer | `checkpoints/gemma3_tokenizer.model` | `--tokenizer_path` |
-
-- Supply `--gemma_ckpt` for fresh VLA training.
-- `--tokenizer_path` overrides the reference tokenizer used by default.
-
-Download the [Gemma 3 4B base weights](https://huggingface.co/google/gemma-3-4b-pt) with your Hugging Face access
-and convert them with the ABC tokenizer:
-
-```bash
-hf download google/gemma-3-4b-pt --local-dir checkpoints/gemma3_4b_hf
-cp "$ABC_REFERENCE"/abc_minimal/gemma/tokenizer/gemma3_cleaned_262144_v2.spiece.model checkpoints/gemma3_tokenizer.model
-JAX_PLATFORMS=cpu python -m scripts.convert_gemma_checkpoint \
-    checkpoints/gemma3_4b_hf checkpoints/gemma3_4b_pt_nnx.pkl \
-    --tokenizer checkpoints/gemma3_tokenizer.model
-```
-
-- Use the ABC tokenizer to match the expected special tokens.
-- Conversion resizes SigLIP position embeddings to 224×224.
-- Add `--reference-output checkpoints/gemma3_4b_pt_reference.pt` for a PyTorch reference export.
-
-## Training
-
-### Shared options
+### Shared training options
 
 | Option | Purpose |
 | --- | --- |
@@ -240,11 +155,70 @@ python main_dit.py \
 - Model-only restore skips separate pretrained-backbone initialization and cannot be combined with full TrainState restore.
 - For a rolling recovery checkpoint, pass `--restore_path=exp/.../latest --restore_epoch=0`.
 
-### ABC-DiT
+## ABC-DiT
+
+### Assets
+
+| Asset | Default or example path | Flag |
+| --- | --- | --- |
+| DINOv3 ViT-B/16 checkpoint | `checkpoints/dinov3_vitb16_nnx.pkl` | Training: `--dino_ckpt` |
+| CLIP ViT-B/32 text checkpoint | `checkpoints/clip_vitb32_text_nnx.pkl` | Training: `--clip_ckpt`<br>Evaluation: `--clip_checkpoint` |
+| CLIP BPE vocabulary | `cache/clip/bpe_simple_vocab_16e6.txt.gz` | Training: `--clip_bpe_path`<br>Evaluation: `--clip_bpe` |
+| Released 200k pretrained policy | `checkpoints/pretrain_200k/model.pkl` | Training: `--restore_model_path`<br>Evaluation: `--checkpoint` |
+| Released 75k bottles policy | `checkpoints/bottles_75k/model.pkl` | Training: `--restore_model_path`<br>Evaluation: `--checkpoint` |
+
+- Encoder paths are defaults, and released-policy paths are examples.
+- Released policies include their trained DINO backbone and require separate CLIP text weights and vocabulary.
+
+Download [DINOv3 ViT-B/16](https://huggingface.co/facebook/dinov3-vitb16-pretrain-lvd1689m) after accepting
+its access terms, then convert it:
+
+```bash
+hf auth login
+hf download facebook/dinov3-vitb16-pretrain-lvd1689m model.safetensors --local-dir checkpoints/dino
+JAX_PLATFORMS=cpu python -m scripts.convert_dino_checkpoint \
+    --input checkpoints/dino/model.safetensors \
+    --output checkpoints/dinov3_vitb16_nnx.pkl
+```
+
+Download the official [OpenAI CLIP weights](https://github.com/openai/CLIP/blob/main/clip/clip.py)
+and vocabulary, then convert the text encoder:
+
+```bash
+mkdir -p checkpoints/clip cache/clip
+curl -fL -o checkpoints/clip/ViT-B-32.pt \
+    https://openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt
+curl -fL -o cache/clip/bpe_simple_vocab_16e6.txt.gz \
+    https://raw.githubusercontent.com/openai/CLIP/main/clip/bpe_simple_vocab_16e6.txt.gz
+JAX_PLATFORMS=cpu python -m scripts.convert_clip_checkpoint \
+    --input checkpoints/clip/ViT-B-32.pt \
+    --output checkpoints/clip_vitb32_text_nnx.pkl
+```
+
+Download and convert the [released ABC policies](https://github.com/amazon-far/abc/blob/6c467cebcecf16a4dce79e6fd87a7ca2281c3ef0/prepare.py):
+
+```bash
+python "$ABC_REFERENCE/prepare.py" --pretrained --cache checkpoints/abc
+python "$ABC_REFERENCE/prepare.py" --checkpoint --cache checkpoints/abc
+
+JAX_PLATFORMS=cpu python -m scripts.convert_dit_checkpoint \
+    --input checkpoints/abc/abc_dit_xl_200k_model.pt \
+    --output checkpoints/pretrain_200k/model.pkl
+cp checkpoints/abc/abc_dit_xl_200k_model.json checkpoints/pretrain_200k/model.json
+
+JAX_PLATFORMS=cpu python -m scripts.convert_dit_checkpoint \
+    --input checkpoints/abc/bottles_75k.pt \
+    --output checkpoints/bottles_75k/model.pkl
+```
+
+- Each conversion writes `norm_stats.json` beside the policy, with separate directories for each policy's statistics.
+- Keep the 200k checkpoint metadata as `model.json` for simulation prompt lookup.
+- Pass `--config path.json` for other DINO-backed architectures. CLIP vision policies are unsupported.
+
+### Training
 
 | Option | Purpose |
 | --- | --- |
-| `--agent.freeze_dino=True` | Freeze the pretrained vision encoder |
 | `--agent.dit_remat_policy` | DiT recomputation, default `dots_with_no_batch_dims_saveable` |
 | `--agent.dino_remat_policy` | DINO recomputation, default `nothing_saveable` |
 | `--agent.log_dino_grad_norms=False` | Disable DINO gradient norms in W&B and `train.csv` |
@@ -271,7 +245,7 @@ python main_dit.py \
     --cache_root=data/bottles --mixture_preset=bottles \
     --run_group=Bottles75k --seed=123 \
     --train_steps=75000 --batch_size=720 --batch_size_per_device=180 \
-    --agent.vision_backbone=dinov3 --agent.freeze_dino=False \
+    --agent.vision_backbone=dinov3 \
     --agent.dino_dtype=bf16 --agent.vision_lr_scale=1.0 \
     --agent.learning_rate=1e-4 --agent.lr_warmup_steps=1000 \
     --agent.adam_beta1=0.9 --agent.adam_beta2=0.95 --agent.adam_epsilon=1e-8 \
@@ -290,7 +264,7 @@ python main_dit.py \
     --cache_root=data --mixture_preset=full \
     --run_group=ABC130kFullPretrain200k --seed=0 \
     --train_steps=200000 --batch_size=4608 --batch_size_per_device=128 \
-    --agent.vision_backbone=dinov3 --agent.freeze_dino=False \
+    --agent.vision_backbone=dinov3 \
     --agent.dino_dtype=bf16 --agent.vision_lr_scale=0.1 \
     --agent.learning_rate=1e-4 --agent.lr_warmup_steps=1000 \
     --agent.adam_beta1=0.9 --agent.adam_beta2=0.95 --agent.adam_epsilon=1e-8 \
@@ -311,48 +285,7 @@ python main_dit.py \
 - Adam settings, prefix noise, and prompt formatting follow the reference code.
 - This recipe uses expanded public data, while the released checkpoint used a five-task, 2.70% sim mixture.
 
-### ABC-VLA
-
-| Setting | Default | Flag |
-| --- | --- | --- |
-| Global batch | 4608 | `--batch_size` |
-| Microbatch per GPU | 16 | `--batch_size_per_device` |
-| Loader workers | 36 | `--num_workers` |
-| Backbone parameter dtype | FP32 | `--agent.backbone.dtype` |
-| Backbone matrix compute | BF16 | `--agent.backbone.autocast_dtype` |
-| Gemma recomputation | `dots_with_no_batch_dims_saveable` | `--agent.backbone.gemma_remat_policy` |
-| SigLIP recomputation | `nothing_saveable` | `--agent.backbone.siglip_remat_policy` |
-| Action-head recomputation | `dots_with_no_batch_dims_saveable` | `--agent.dit.remat_policy` |
-
-Train Gemma/SigLIP with a new observation pool and action head:
-
-```bash
-python main_vla.py --cache_root=data --mixture_preset=full \
-    --gemma_ckpt=checkpoints/gemma3_4b_pt_nnx.pkl \
-    --tokenizer_path=checkpoints/gemma3_tokenizer.model
-```
-
-- Fresh training loads the backbone from `--gemma_ckpt` and keeps the token embedding frozen by default.
-- BF16 matrix compute covers Gemma, SigLIP, and the state projection. Parameters and optimizer state remain FP32
-  with the default configuration; embeddings, normalization, observation pooling, and the action head retain
-  their existing compute dtypes. Set `--agent.backbone.autocast_dtype=float32` for FP32 compute.
-- Adjust the microbatch to fit GPU memory while preserving global batch divisibility.
-- Recomputation flags accept JAX checkpoint-policy names. Set `None` in a config file to disable recomputation.
-- Use the shared [prompt options](#operator-and-subtask-conditioning) and [restore flags](#resuming-and-fine-tuning).
-
-#### Smoke test
-
-Run a short training and validation check on the prepared full data mixture, adjusting batch sizes for your device count:
-
-```bash
-python main_vla.py --test --cache_root=data --mixture_preset=full \
-    --gemma_ckpt=checkpoints/gemma3_4b_pt_nnx.pkl \
-    --tokenizer_path=checkpoints/gemma3_tokenizer.model \
-    --batch_size=16 --batch_size_per_device=4 --num_workers=0 \
-    --train_steps=4 --log_interval=1 --validation_interval=4 --val_batches=1
-```
-
-## Simulation evaluation
+### Simulation evaluation
 
 Run a 30-action smoke test with a model export or full TrainState checkpoint and an unused output directory:
 
@@ -380,7 +313,7 @@ Key options:
 - `--camera_backend mujoco`: use MuJoCo rendering instead of the default MJWarp renderer.
 - `--clip_checkpoint` / `--clip_bpe`: override the CLIP assets.
 
-### Parallel evaluation
+#### Parallel evaluation
 
 Use `--parallel_worlds N` for MJWarp physics and batched inference:
 
@@ -405,13 +338,81 @@ MUJOCO_GL=egl \
 - Compare checkpoints within the same mode because MJWarp differs from CPU physics and is not strictly seed-reproducible.
 - Task support and geometry constraints follow ABC's batched evaluator.
 
-### Library API
+#### Library API
 
 - Use [DiTInferencePolicy and DiTActor](eval/abc_policy.py) with [make_env](eval/environments.py) and
   [evaluate / aggregate](eval/evaluation.py).
 - The shared rollout loop supports batched observations, per-world JAX sampling keys, optional carry or RTC action prefixes,
   and [video recording](eval/video.py).
 - See module docstrings for interfaces and [task_configs.py](eval/task_configs.py) for timeout sources.
+
+## ABC-VLA
+
+### Assets
+
+| Asset | Example path | Flag |
+| --- | --- | --- |
+| Converted Gemma 3 4B/SigLIP backbone | `checkpoints/gemma3_4b_pt_nnx.pkl` | `--gemma_ckpt` |
+| ABC Gemma SentencePiece tokenizer | `checkpoints/gemma3_tokenizer.model` | `--tokenizer_path` |
+
+- Supply `--gemma_ckpt` for fresh VLA training.
+- `--tokenizer_path` overrides the reference tokenizer used by default.
+
+Download the [Gemma 3 4B base weights](https://huggingface.co/google/gemma-3-4b-pt) with your Hugging Face access
+and convert them with the ABC tokenizer:
+
+```bash
+hf download google/gemma-3-4b-pt --local-dir checkpoints/gemma3_4b_hf
+cp "$ABC_REFERENCE"/abc_minimal/gemma/tokenizer/gemma3_cleaned_262144_v2.spiece.model checkpoints/gemma3_tokenizer.model
+JAX_PLATFORMS=cpu python -m scripts.convert_gemma_checkpoint \
+    checkpoints/gemma3_4b_hf checkpoints/gemma3_4b_pt_nnx.pkl \
+    --tokenizer checkpoints/gemma3_tokenizer.model
+```
+
+- Use the ABC tokenizer to match the expected special tokens.
+- Conversion resizes SigLIP position embeddings to 224×224.
+- Add `--reference-output checkpoints/gemma3_4b_pt_reference.pt` for a PyTorch reference export.
+
+### Training
+
+| Setting | Default | Flag |
+| --- | --- | --- |
+| Global batch | 4608 | `--batch_size` |
+| Microbatch per GPU | 16 | `--batch_size_per_device` |
+| Loader workers | 36 | `--num_workers` |
+| Backbone parameter dtype | FP32 | `--agent.backbone.dtype` |
+| Backbone matrix compute | BF16 | `--agent.backbone.autocast_dtype` |
+| Gemma recomputation | `dots_with_no_batch_dims_saveable` | `--agent.backbone.gemma_remat_policy` |
+| SigLIP recomputation | `nothing_saveable` | `--agent.backbone.siglip_remat_policy` |
+| Action-head recomputation | `dots_with_no_batch_dims_saveable` | `--agent.dit.remat_policy` |
+
+Train Gemma/SigLIP with a new observation pool and action head:
+
+```bash
+python main_vla.py --cache_root=data --mixture_preset=full \
+    --gemma_ckpt=checkpoints/gemma3_4b_pt_nnx.pkl \
+    --tokenizer_path=checkpoints/gemma3_tokenizer.model
+```
+
+- Fresh training loads the backbone from `--gemma_ckpt` and keeps the token embedding frozen by default.
+- BF16 matrix compute covers Gemma, SigLIP, and the state projection. Parameters and optimizer state remain FP32
+  with the default configuration. Embeddings, normalization, observation pooling, and the action head retain
+  their existing compute dtypes. Set `--agent.backbone.autocast_dtype=float32` for FP32 compute.
+- Adjust the microbatch to fit GPU memory while preserving global batch divisibility.
+- Recomputation flags accept JAX checkpoint-policy names. Set `None` in a config file to disable recomputation.
+- Use the shared [prompt options](#operator-and-subtask-conditioning) and [restore flags](#resuming-and-fine-tuning).
+
+#### Smoke test
+
+Run a short training and validation check on the prepared full data mixture, adjusting batch sizes for your device count:
+
+```bash
+python main_vla.py --test --cache_root=data --mixture_preset=full \
+    --gemma_ckpt=checkpoints/gemma3_4b_pt_nnx.pkl \
+    --tokenizer_path=checkpoints/gemma3_tokenizer.model \
+    --batch_size=16 --batch_size_per_device=4 --num_workers=0 \
+    --train_steps=4 --log_interval=1 --validation_interval=4 --val_batches=1
+```
 
 ## Changelog
 
@@ -421,9 +422,6 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
 
 #### DiT
 
-- **Optional DINO freezing (2026-10-06):** `--agent.freeze_dino=True` excludes
-  pretrained DINO parameters from differentiation and optimizer state/updates.
-  Attention pooling and the rest of the policy remain trainable. Freezing is disabled by default.
 - **Global masked loss (2026-10-01):** normalize by valid action counts across
   all GPUs and accumulation microbatches. Torch DDP averages locally normalized
   losses, so results differ when ranks have unequal valid counts.
@@ -432,8 +430,7 @@ Reference: [amazon-far/abc at `6c467ceb`](https://github.com/amazon-far/abc/tree
   RoPE augmentation draw. Controlled parity checks use matched stochastic inputs.
 - **Unused parameters (2026-10-01):** remove the frozen, unused `img_proj` layer
   and ignore its weights during conversion. This avoids optimizer state or
-  weight decay for unused parameters with zero JAX gradients. DINO stays trainable
-  by default.
+  weight decay for unused parameters with zero JAX gradients. DINO remains trainable.
 - **Pretrained/scratch learning rates (2026-10-06):** apply `vision_lr_scale`
   only to pretrained DINO components. Attention pooling and the rest of the policy
   use the full `learning_rate`.
@@ -482,6 +479,6 @@ These precision fixes and backend differences affect model computations in both 
 
 - **Backbone precision:** BF16 matrix compute is enabled by default in Gemma, SigLIP, and the state projection,
   following the scope of ABC's default PyTorch backbone autocast. Native JAX GELU and attention implementations
-  are retained; exact numerical and training parity with the PyTorch reference remain unresolved.
+  are retained, and exact numerical and training parity with the PyTorch reference remain unresolved.
 - **Numerical targets:** PyTorch and the official Gemma Linen implementation use different precision policies.
   Full decoder and training-gradient comparisons against Linen remain outstanding.

@@ -101,15 +101,12 @@ class DiTPolicy(nnx.Module):
         )
 
     def configure_filter(self):
-        """Select policy parameters, optionally freezing pretrained DINO weights."""
-        trainable = nnx.All(nnx.Param, PathRegex(r"networks/.*"))
-        if not self.config.get("freeze_dino", False):
-            return trainable
-        return nnx.All(trainable, nnx.Not(PRETRAINED_DINO))
+        """Select all policy network parameters for training."""
+        return nnx.All(nnx.Param, PathRegex(r"networks/.*"))
 
     def gradient_metrics(self, grads: nnx.State) -> dict[str, jax.Array]:
         """Measure DINO parameter gradients from the policy loss before clipping."""
-        if not self.config.get("log_dino_grad_norms", True) or self.config.freeze_dino:
+        if not self.config.get("log_dino_grad_norms", True):
             return {}
         backbone = grads["networks"]["img_backbone"]["dinov3_model"]
         metrics = {"dino_grad_norm/total": optax.global_norm(jax.tree.map(lambda g: g.astype(jnp.float32), backbone))}
@@ -376,7 +373,6 @@ def get_config():
             task_embed_dim=512,
             # Visual encoder.
             vision_backbone="dinov3",  # Pretrained backbone model ("dinov3" or "clip").
-            freeze_dino=False,  # Freeze pretrained DINO components.
             dino_dtype="bf16",  # Backbone computation dtype ("bf16" or "fp32").
             dino_remat_policy="nothing_saveable",  # Checkpoint policy for scanned DINO blocks.
             vit_embed_dim=768,
