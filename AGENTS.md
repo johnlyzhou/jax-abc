@@ -37,7 +37,11 @@ This repository implements ABC-DiT training and inference in JAX with Flax NNX.
 
 ## Type Hints and Docstrings
 
-- Add type hints to method parameters and return values, accurately reflecting the supported inputs and outputs.
+- Only add parameter type hints when a function accepts heterogeneous input types. Omit them when all inputs share
+  one type, such as jax.Array.
+- Omit return type hints for outputs of a single type, such as jax.Array. Use return annotations only for heterogeneous
+  outputs when they clarify the structure.
+- Omit return type annotations on constructors (__init__); do not add -> None.
 - Use a TypedDict when it helps describe the structure of an observation dictionary.
 - Keep imports needed only for typing under TYPE_CHECKING when practical.
 - Use Google-style docstrings. Keep the summary short; use Args and Returns when explaining parameters and results.

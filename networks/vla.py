@@ -1,13 +1,10 @@
 import copy
 import math
-from collections.abc import Sequence
 from functools import partial
-from typing import Any
 
 import einops
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax import nnx
 from flax.nnx import initializers as init
 
@@ -250,6 +247,7 @@ class GemmaVLABackbone(nnx.Module):
         config,
         *,
         state_dim: int,
+        num_images: int,
         rngs: nnx.Rngs,
         model_config: GemmaConfig | None = None,
         parameter_dtype: jnp.dtype = jnp.float32,
@@ -261,6 +259,7 @@ class GemmaVLABackbone(nnx.Module):
         self.model_config.vision_config.image_size = config.image_size
         self.model_config.vision_config.encoding_sequence_length = 64
         self.fixed_seq_len = config.fixed_seq_len
+        self.num_images = num_images
 
         # Initialize backbone components.
         self.gemma_model = Gemma3ForMultimodalLM(self.model_config, rngs=rngs)
@@ -276,7 +275,33 @@ class GemmaVLABackbone(nnx.Module):
         self.tokenizer.register_state_token(self.state_proj_id, tag=STATE_TOKEN_TAG)
         self.action_start_token_id = self.tokenizer.get_unused_id()
         self.tokenizer.register_special_token(self.action_start_token_id, ACTION_START_TAG)
+        delimiter = self.tokenizer.encode("\n\n", bos=False, eos=False)
+        placeholders = [
+            self.tokenizer.image_token_placeholder_id
+        ] * self.model_config.vision_config.encoding_sequence_length
+        self.image_token_ids = tuple(
+            delimiter + [self.tokenizer.boi_id] + placeholders + [self.tokenizer.eoi_id] + delimiter
+        )
+        self.prompt_capacity = self.fixed_seq_len - (
+            1 + self.num_images * len(self.image_token_ids) + int(config.proprio_token) + 1
+        )
         self.set_feature_layer(config.feature_layer)
+
+    def assemble_inputs(self, prompt_token_ids, prompt_lengths):
+        """Assemble fixed-length multimodal token IDs and unpadded lengths using JAX arrays."""
+        image_tokens = einops.repeat(
+            jnp.asarray(self.image_token_ids, dtype=jnp.int32), "i -> (n i)", n=self.num_images
+        )
+        prefix = jnp.concatenate(
+            [jnp.asarray([self.tokenizer.bos_id], dtype=jnp.int32), image_tokens]
+            + ([jnp.asarray([self.state_proj_id], dtype=jnp.int32)] if self.config.proprio_token else [])
+        )
+        input_ids = jnp.full((prompt_token_ids.shape[0], self.fixed_seq_len), self.tokenizer.pad_id, dtype=jnp.int32)
+        input_ids = input_ids.at[:, : prefix.size].set(prefix)
+        input_ids = input_ids.at[:, prefix.size : prefix.size + prompt_token_ids.shape[1]].set(prompt_token_ids)
+        action_positions = prefix.size + jnp.asarray(prompt_lengths)
+        input_ids = input_ids.at[jnp.arange(input_ids.shape[0]), action_positions].set(self.action_start_token_id)
+        return input_ids, action_positions + 1
 
     def set_feature_layer(self, layer_index: int):
         """Select the inclusive feature layer, allowing negative indices from the end."""
@@ -299,50 +324,6 @@ class GemmaVLABackbone(nnx.Module):
             )
         midpoint = jnp.asarray(0.5, dtype=jnp.float32)
         return (images - midpoint) / midpoint
-
-    def build_inputs(self, images: jax.Array, prompts: Sequence[str]):
-        """Build each example's image list followed by text with optional state and action-start tags."""
-        inputs = []
-        for index, prompt in enumerate(prompts):
-            text = prompt.replace("_", " ")
-            if self.config.proprio_token:
-                text = f"{STATE_TOKEN_TAG} {text} {ACTION_START_TAG}"
-            else:
-                text = f"{text} {ACTION_START_TAG}"
-            inputs.append([*images[index], text])
-        return inputs
-
-    def tokenize_inputs(self, inputs: Sequence[Sequence[str | jax.Array]]) -> dict[str, Any]:
-        """Tokenize interleaved images and text on the host, returning padded JAX IDs and unpadded lengths.
-
-        Each image contributes newline delimiters, begin/end image tokens, and encoding_sequence_length
-        placeholders. Image values are not used by the tokenizer.
-        """
-        all_token_ids = []
-        prompt_lengths = []
-        for example in inputs:
-            token_ids = [self.tokenizer.bos_id]
-            for element in example:
-                if isinstance(element, str):
-                    token_ids.extend(self.tokenizer.encode(element, bos=False, eos=False))
-                elif isinstance(element, jax.Array):
-                    token_ids.extend(self.tokenizer.encode("\n\n", bos=False, eos=False))
-                    token_ids.append(self.tokenizer.boi_id)
-                    token_ids.extend(
-                        [self.tokenizer.image_token_placeholder_id]
-                        * self.model_config.vision_config.encoding_sequence_length
-                    )
-                    token_ids.append(self.tokenizer.eoi_id)
-                    token_ids.extend(self.tokenizer.encode("\n\n", bos=False, eos=False))
-                else:
-                    raise TypeError(f"Unsupported multimodal element {type(element)!r}")
-            all_token_ids.append(token_ids)
-            prompt_lengths.append(len(token_ids))
-
-        input_ids = np.full((len(inputs), max(prompt_lengths)), self.tokenizer.pad_id, dtype=np.int32)
-        for index, token_ids in enumerate(all_token_ids):
-            input_ids[index, : len(token_ids)] = token_ids
-        return {"user_input_token_ids": jnp.asarray(input_ids), "prompt_lengths": prompt_lengths}
 
     def embed_text(self, input_ids):
         """Return text embeddings scaled by the square root of the hidden size."""
@@ -371,37 +352,37 @@ class GemmaVLABackbone(nnx.Module):
         }
 
     def __call__(self, batch):
-        """Return selected Gemma hidden states and a padding mask with True marking padding."""
-        images = batch["images"]
-        normalized_images = self.normalize_images(batch["images"])
-        multimodal_inputs = self.build_inputs(normalized_images, batch["prompts"])
-        tokenized_inputs = self.tokenize_inputs(multimodal_inputs)
-        context_ids = tokenized_inputs["user_input_token_ids"]
-        context_lengths = tokenized_inputs["prompt_lengths"]
-        assert max(context_lengths) <= self.fixed_seq_len, (
-            f"Multimodal sequence length {max(context_lengths)} exceeds fixed sequence length {self.fixed_seq_len}."
-        )
+        """Return selected Gemma hidden states and a padding mask.
 
-        # Initialize fixed-length sequence with padding tokens.
-        input_ids = jnp.full((images.shape[0], self.fixed_seq_len), self.tokenizer.pad_id, dtype=jnp.int32)
-        input_ids = input_ids.at[:, : context_ids.shape[1]].set(context_ids)
-        input_embeds = jnp.zeros(
-            (images.shape[0], self.fixed_seq_len, self.model_config.hidden_size), dtype=self.model_config.get_dtype()
-        )
+        Args:
+            batch: Pretokenized observation dictionary with the following keys:
+                images: Stacked images of shape (B, N, H, W, C) normalized between [0, 1].
+                state: State array of shape (B, state_dim), projected into the state token when enabled.
+                prompt_token_ids: Padded text-only token IDs of shape (B, L), with L within prompt_capacity.
+                prompt_lengths: Unpadded text-token counts of shape (B,).
+
+        Returns:
+            Hidden states of shape (B, fixed_seq_len, hidden_size) from the selected feature layer, and a
+            boolean padding mask of shape (B, fixed_seq_len), with True marking padding.
+        """
+        images = batch["images"]
+        if images.shape[1] != self.num_images:
+            raise ValueError(f"Expected {self.num_images} images per example, got {images.shape[1]}.")
+        if batch["prompt_token_ids"].shape[0] != images.shape[0]:
+            raise ValueError("Provide one tokenized prompt per image batch example.")
+        normalized_images = self.normalize_images(batch["images"])
+        input_ids, context_lengths = self.assemble_inputs(batch["prompt_token_ids"], batch["prompt_lengths"])
 
         # Assemble context containing text, state, and image information.
-        context_embeds = self.embed_text(context_ids)
-        context_embeds = self.inject_state(context_embeds, context_ids, batch["state"])
-        context_embeds = self.encode_images(context_embeds, normalized_images, context_ids)
+        input_embeds = self.embed_text(input_ids)
+        input_embeds = self.inject_state(input_embeds, input_ids, batch["state"])
+        input_embeds = self.encode_images(input_embeds, normalized_images, input_ids)
 
-        # Copy context embedding into the fixed-length input (already contains padding).
+        # Zero padded positions before passing embeddings into the decoder.
         positions = jnp.arange(self.fixed_seq_len)
         lengths = jnp.asarray(context_lengths)
         valids = positions[None, :] < lengths[:, None]
-        context_length = context_ids.shape[1]
-        input_embeds = input_embeds.at[:, :context_length].set(
-            jnp.where(valids[:, :context_length, None], context_embeds, 0.0)
-        )
+        input_embeds = jnp.where(valids[..., None], input_embeds, 0.0)
 
         # Causal attention with bidirectional attention within an image, limited to a sliding window in local layers.
         attn_mask, local_attn_mask = self.gemma_model.create_attention_mask(input_ids)

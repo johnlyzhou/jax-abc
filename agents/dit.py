@@ -129,7 +129,7 @@ class DiTPolicy(nnx.Module):
             # Linear warmup.
             return config.learning_rate * jnp.minimum((step + 1) / max(config.lr_warmup_steps, 1), 1.0)
 
-        no_decay = PathRegex(config.weight_decay_mask)
+        no_decay = PathRegex(config.weight_decay_mask) if config.weight_decay_mask is not None else None
 
         def param_path(path):
             """Match dictionary paths and ignore the VariableState value attribute."""
@@ -145,7 +145,7 @@ class DiTPolicy(nnx.Module):
                 b2=config.adam_beta2,
                 eps=config.adam_epsilon,
                 weight_decay=config.weight_decay,
-                mask=decay_mask,
+                mask=decay_mask if no_decay is not None else None,
             )
 
         def param_labels(params):
@@ -389,7 +389,7 @@ def get_config():
             learning_rate=1e-4,
             lr_warmup_steps=1000,
             weight_decay=0.01,
-            weight_decay_mask=r".*/(bias|scale|gamma)",  # Standard weight decay masking.
+            weight_decay_mask=None,  # Optional regex matching parameters excluded from weight decay.
             adam_beta1=0.9,
             adam_beta2=0.95,
             adam_epsilon=1e-8,
