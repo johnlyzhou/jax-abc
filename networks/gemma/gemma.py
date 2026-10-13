@@ -20,10 +20,7 @@ def precompute_rotary_freqs(
     theta: float = 10_000.0,
     rope_scaling_factor: float = 1.0,
 ) -> tuple[jax.Array, jax.Array]:
-    """Return float32 cosine/sine tables of shape (max_seq_len, head_dim // 2).
-
-    theta controls the frequency base; rope_scaling_factor divides the frequencies for longer contexts.
-    """
+    """Return float32 cosine/sine tables of shape (max_seq_len, head_dim // 2)."""
     exponents = jnp.arange(0, head_dim, 2, dtype=jnp.float32) / head_dim
     frequencies = 1.0 / (theta**exponents) / rope_scaling_factor
     angles = jnp.arange(max_seq_len, dtype=jnp.float32)[:, None] * frequencies[None, :]
@@ -202,7 +199,7 @@ class GemmaModel(nnx.Module):
         layer_fn = Gemma3DecoderLayer.__call__
         if self.remat_policy is not None:
             policy = getattr(jax.checkpoint_policies, self.remat_policy)
-            # Prevent compiler elimination of checkpoints in the unrolled decoder.
+            # Prevent the compiler from eliminating checkpoints in the unrolled decoder.
             layer_fn = nnx.remat(layer_fn, policy=policy)
         for i, layer in enumerate(self.layers):
             hidden_states = layer_fn(layer, hidden_states, freqs_cis[layer.attn_type], mask, local_mask)
@@ -232,11 +229,17 @@ class Gemma3ForMultimodalLM(nnx.Module):
         self.text_token_embedder = nnx.Embed(config.vocab_size, config.hidden_size, dtype=self.dtype, rngs=rngs)
         self.model = GemmaModel(config, rngs=rngs, remat_policy=gemma_remat_policy)
         self.siglip_vision_model = SigLIPVisionModel(
-            config.vision_config, rngs=rngs, dtype_mm=str(self.dtype), remat_policy=siglip_remat_policy
+            config.vision_config,
+            rngs=rngs,
+            dtype_mm=str(self.dtype),
+            remat_policy=siglip_remat_policy,
         )
         self.mm_soft_embedding_norm = RMSNorm(config.vision_config.embedding_dim, eps=config.rms_norm_eps)
         self.mm_input_projection = Linear(
-            config.vision_config.embedding_dim, config.hidden_size, dtype=self.dtype, rngs=rngs
+            config.vision_config.embedding_dim,
+            config.hidden_size,
+            dtype=self.dtype,
+            rngs=rngs,
         )
         self.local_freqs = Constant(
             precompute_rotary_freqs(

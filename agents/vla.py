@@ -159,7 +159,7 @@ class VLAPolicy(nnx.Module):
             batch: Pretokenized, array-only observations with actions of shape (B, T, action_dim).
             noise: Optional Gaussian noise of shape (B * draws, T, action_dim) or (B, draws, T, action_dim).
             t: Optional diffusion times, one per draw. Singleton trailing dimensions are accepted.
-            prefix_lengths: Optional prefix lengths, one per draw; overrides sampled lengths outside validation.
+            prefix_lengths: Optional prefix lengths, one per draw.
             num_diffusion_draws: Independent draws per observation. Defaults to the configured count.
             validation: Disable prefixes and report sampled action MSE.
         """
@@ -189,7 +189,7 @@ class VLAPolicy(nnx.Module):
             t = jax.random.uniform(self.rngs.training(), (count,))
         t = t.reshape(count, 1, 1)
 
-        # Keep action prefixes at time zero during training; validation uses fully noisy inputs.
+        # Set time for action prefixes to zero during training.
         max_prefix = self.config["max_action_prefix"]
         prefix_probability = self.config["p_prefix_cond"]
         prefix_mask = None
